@@ -20,8 +20,20 @@ env:
 
 jobs:
   cargo-test:
-    name: cargo test
-    runs-on: ubuntu-latest
+    name: cargo test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-latest
+          - name: macos-arm64
+            os: macos-latest
+          - name: macos-amd64
+            os: macos-15
+          - name: windows
+            os: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -33,11 +45,24 @@ jobs:
         run: cargo test --locked
 
       - name: Run cargo publish dry-run
+        if: matrix.os == 'ubuntu-latest'
         run: cargo publish --dry-run --locked
 
   bazel-test:
-    name: bazelisk test
-    runs-on: ubuntu-latest
+    name: bazelisk test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-latest
+          - name: macos-arm64
+            os: macos-latest
+          - name: macos-amd64
+            os: macos-15
+          - name: windows
+            os: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -59,9 +84,15 @@ jobs:
             bazel-cache-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure Bazel cache
+        shell: bash
         run: |
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            # Windows works best with a very short path as per https://bazel.build/configure/windows#long-path-issues.
+            echo "startup --output_user_root=C:/" >> .bazelrc
+          fi
           echo "common --repository_cache=~/.cache/bazel-repo" >> .bazelrc
           echo "build --disk_cache=~/.cache/bazel-disk" >> .bazelrc
 
       - name: Run bazelisk test
+        shell: bash
         run: bazelisk test -c opt --test_output=errors //src/... //tests/...
