@@ -705,20 +705,25 @@ impl RoarRenderer {
         gain: &Gain,
         duration: Samples,
     ) -> Result<(), OarError> {
-        if !self.active_elements.contains_key(&id) {
-            return Err(OarError::InvalidParameter);
-        }
-        let params = self.element_gains.entry(id).or_default();
-        let param = params.entry(gain_id).or_insert_with(|| GainParameter::new(gain_id));
-        param.updates.push_back(GainUpdate { gain: gain.variant.clone(), duration, elapsed: 0 });
-
-        let group_id = self.element_to_group.get(&id).copied().ok_or(OarError::InvalidParameter)?;
         let is_obr_element = self.is_binaural_route(id)?;
-        if is_obr_element
-            && let Some(renderers) = self.group_renderers.get_mut(&group_id)
-            && let Some(rdr) = renderers.iter_mut().find(|r| r.element_id.is_none())
-        {
-            rdr.renderer.update_element_gain(id, gain_id, gain, duration)?;
+        if is_obr_element {
+            // OBR manages its own gain updates, so we push this update directly and do NOT keep it
+            // in `self.element_gains`.
+            let group_id =
+                self.element_to_group.get(&id).copied().ok_or(OarError::InvalidParameter)?;
+            if let Some(renderers) = self.group_renderers.get_mut(&group_id)
+                && let Some(rdr) = renderers.iter_mut().find(|r| r.element_id.is_none())
+            {
+                rdr.renderer.update_element_gain(id, gain_id, gain, duration)?;
+            }
+        } else {
+            let params = self.element_gains.entry(id).or_default();
+            let param = params.entry(gain_id).or_insert_with(|| GainParameter::new(gain_id));
+            param.updates.push_back(GainUpdate {
+                gain: gain.variant.clone(),
+                duration,
+                elapsed: 0,
+            });
         }
         Ok(())
     }
@@ -848,5 +853,37 @@ impl RoarRenderer {
         Ok(self
             .individual_target_layout_for_config(config)
             .is_some_and(|target_layout| Self::config_uses_downmix_renderer(config, target_layout)))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::common::config::{BinauralFilterProfile, ElementRenderingConfig};
+    use crate::common::definitions::{ChannelBasedConfig, InputLayout, SampleRate};
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn update_element_gain_for_binaural_element_does_not_queue_individual_element_gains() {
+        let samples = Samples::new(256).unwrap();
+        let config =
+            Config::new(OutputLayout::Binaural, samples, SampleRate::new(48000).unwrap()).unwrap();
+        let mut renderer = RoarRenderer::create(&config).unwrap();
+        let group_id = renderer.add_audio_group().unwrap();
+        let element_cfg = AudioElementConfig::ChannelBased(ChannelBasedConfig {
+            layout: InputLayout::Stereo,
+            downmix_info: None,
+            rendering_config: Some(ElementRenderingConfig {
+                headphones_rendering_mode: HeadphonesRenderingMode::WorldLocked,
+                binaural_filter_profile: BinauralFilterProfile::Ambient,
+            }),
+        });
+        renderer.add_element(group_id, 1, &element_cfg).unwrap();
+        let gain = Gain::new_constant(Decibels::new(-6.0).unwrap()).unwrap();
+
+        let result = renderer.update_element_gain(1, 100, &gain, samples);
+
+        expect_that!(result, ok(eq(())));
+        expect_true!(renderer.element_gains.is_empty());
     }
 }
