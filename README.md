@@ -81,7 +81,7 @@ Add `aom-roar` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-aom-roar = "1.0.0"
+aom-roar = "1.1.0"
 ```
 
 Or to depend on a specific Git revision directly:
