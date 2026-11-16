@@ -127,8 +127,7 @@ void RunAnimatedObjectTest(
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull()) << error_message;
 
-  using RoarPtr = std::unique_ptr<roar_t, decltype(&roar_destroy)>;
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull()) << error_message;
 
   const uint32_t c_samples_per_channel = oar_get_samples_per_channel(oar.get());

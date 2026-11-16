@@ -431,8 +431,10 @@ TEST(AbiEquivalenceTest, CoexistsWithLiboarHeadersAndCreatesBothRenderers) {
 
   std::unique_ptr<oar_t, decltype(&oar_destroy)> oar(oar_create(&oar_config),
                                                      oar_destroy);
-  std::unique_ptr<roar_t, decltype(&roar_destroy)> roar(
-      roar_create(&roar_config), roar_destroy);
+  struct RoarDeleter {
+    void operator()(roar_t* ptr) const { roar_destroy(ptr); }
+  };
+  std::unique_ptr<roar_t, RoarDeleter> roar(roar_create(&roar_config));
 
   ASSERT_NE(oar, nullptr);
   ASSERT_NE(roar, nullptr);

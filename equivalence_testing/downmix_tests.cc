@@ -50,8 +50,7 @@ void RunDownmixTest(
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
 
-  using RoarPtr = std::unique_ptr<roar_t, decltype(&roar_destroy)>;
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   const uint32_t c_samples_per_channel = oar_get_samples_per_channel(oar.get());
@@ -154,8 +153,7 @@ void RunMultiElementDownmixTest(
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
 
-  using RoarPtr = std::unique_ptr<roar_t, decltype(&roar_destroy)>;
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   const uint32_t c_samples_per_channel = oar_get_samples_per_channel(oar.get());

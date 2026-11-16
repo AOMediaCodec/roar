@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,12 @@ uint32_t oar_get_number_of_audio_elements(const roar_t* oar);
 }  // extern "C"
 
 namespace roar_equivalence_testing {
+
+struct RoarDeleter {
+  void operator()(roar_t* roar) const { roar_destroy(roar); }
+};
+
+using RoarPtr = std::unique_ptr<roar_t, RoarDeleter>;
 
 // Returns all valid ambisonic orders.
 std::vector<roar_hoa_t> GetAllAmbisonicOrders();

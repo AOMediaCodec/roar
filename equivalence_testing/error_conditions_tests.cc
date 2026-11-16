@@ -28,7 +28,6 @@ const uint32_t samples_per_channel = 256;
 const uint32_t sampling_rate = 48000;
 
 using OarPtr = std::unique_ptr<roar_t, decltype(&oar_destroy)>;
-using RoarPtr = std::unique_ptr<roar_t, decltype(&roar_destroy)>;
 
 TEST(ErrorConditionsTest, UpdateHeadPositionWithoutHeadTrackingEnabled) {
   roar_config_t config = {};
@@ -38,7 +37,7 @@ TEST(ErrorConditionsTest, UpdateHeadPositionWithoutHeadTrackingEnabled) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   // Create head rotation metadata
@@ -70,7 +69,7 @@ TEST(ErrorConditionsTest, EnableHeadTrackingOnNonBinauralLayout) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_res = oar_enable_head_tracking(oar.get(), 1);
@@ -88,7 +87,7 @@ TEST(ErrorConditionsTest, AddElementWithInvalidGroupId) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   roar_audio_element_config_t element_config = {};
@@ -115,7 +114,7 @@ TEST(ErrorConditionsTest, RemoveNonExistentElement) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   // Do successfully add a group.
@@ -141,7 +140,7 @@ TEST(ErrorConditionsTest, AddDuplicateElementId) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_gid = oar_add_audio_group(oar.get());
@@ -177,7 +176,7 @@ TEST(ErrorConditionsTest, UpdateMetadataForNonExistentElement) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   roar_metadata_t metadata = {};
@@ -204,7 +203,7 @@ TEST(ErrorConditionsTest, UpdateMetadataForNonExistentGroup) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   roar_metadata_t metadata = {};
@@ -229,7 +228,7 @@ TEST(ErrorConditionsTest, UpdateMetadataWithInvalidType) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_gid = oar_add_audio_group(oar.get());
@@ -269,7 +268,7 @@ TEST(ErrorConditionsTest,
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_gid = oar_add_audio_group(oar.get());
@@ -330,7 +329,7 @@ TEST(ErrorConditionsTest,
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_gid = oar_add_audio_group(oar.get());
@@ -403,7 +402,7 @@ TEST(ErrorConditionsTest, InvalidDownmixModeWithoutConsumerReturnsOk) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_gid = oar_add_audio_group(oar.get());
@@ -468,7 +467,7 @@ TEST(ErrorConditionsTest, InvalidDownmixModeOnMatching512LayoutReturnsOk) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_gid = oar_add_audio_group(oar.get());
@@ -511,7 +510,7 @@ TEST(ErrorConditionsTest,
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_gid = oar_add_audio_group(oar.get());
@@ -547,7 +546,7 @@ TEST(ErrorConditionsTest,
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_gid = oar_add_audio_group(oar.get());
@@ -589,7 +588,7 @@ TEST(ErrorConditionsTest, ReservedElementMetadataTypeCountReturnsNotSupported) {
 
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
 
   int c_gid = oar_add_audio_group(oar.get());
@@ -629,7 +628,7 @@ TEST(ErrorConditionsTest,
   config.sampling_rate = sampling_rate;
   OarPtr oar(oar_create(&config), oar_destroy);
   ASSERT_THAT(oar, NotNull());
-  RoarPtr roar(roar_create(&config), roar_destroy);
+  RoarPtr roar(roar_create(&config));
   ASSERT_THAT(roar, NotNull());
   const auto out_of_range_type = static_cast<roar_metadata_type_t>(999);
 
