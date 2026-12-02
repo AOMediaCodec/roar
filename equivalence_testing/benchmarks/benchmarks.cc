@@ -10,8 +10,10 @@
  * www.aomedia.org/license/patent.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "absl/base/log_severity.h"
 #include "absl/log/absl_check.h"
@@ -101,6 +103,98 @@ void RunDynamicRenderLoop(benchmark::State& state, RendererInstance& renderer,
       for (size_t i = 0; i < element_ids.size(); ++i) {
         renderer.UpdateAudioElementData(element_ids[i], &input_block);
         renderer.UpdateAudioElementMetadata(element_ids[i], metadatas[i]);
+      }
+      benchmark::DoNotOptimize(renderer.Render(&output_block));
+    }
+  }
+
+  SetAudioMetrics(state, num_frames, frame_size, sample_rate);
+}
+
+// Executes a benchmark render loop for static or long-duration animated object
+// metadata, refreshing a `num_frames`-long metadata block once per outer
+// benchmark iteration so OLR queues never expire mid-benchmark.
+void RunStaticObjectRenderLoop(
+    benchmark::State& state, RendererInstance& renderer,
+    absl::Span<const uint32_t> element_ids, roar_audio_block_t& input_block,
+    roar_audio_block_t& output_block,
+    absl::Span<const roar_metadata_t> warmup_metadatas,
+    absl::Span<const roar_metadata_t> iteration_metadatas, int64_t num_frames,
+    uint32_t frame_size = kDefaultFrameSize,
+    uint32_t sample_rate = kDefaultSampleRate) {
+  ABSL_CHECK_EQ(element_ids.size(), warmup_metadatas.size());
+  ABSL_CHECK_EQ(element_ids.size(), iteration_metadatas.size());
+
+  const size_t output_samples = static_cast<size_t>(output_block.channels) *
+                                output_block.samples_per_channel;
+
+  // Two-frame warm-up verifies metadata remains active past frame 0.
+  for (size_t i = 0; i < element_ids.size(); ++i) {
+    ABSL_CHECK_EQ(renderer.UpdateAudioElementMetadata(element_ids[i],
+                                                      warmup_metadatas[i]),
+                  0);
+  }
+  for (int f = 0; f < 2; ++f) {
+    std::fill_n(output_block.data, output_samples, 0.0f);
+    FeedAudioElements(renderer, element_ids, input_block);
+    ABSL_CHECK_EQ(renderer.Render(&output_block), 0);
+  }
+  ABSL_CHECK(
+      HasNonZeroSample(absl::MakeConstSpan(output_block.data, output_samples)));
+
+  for (auto unused : state) {
+    for (size_t i = 0; i < element_ids.size(); ++i) {
+      renderer.UpdateAudioElementMetadata(element_ids[i],
+                                          iteration_metadatas[i]);
+    }
+    for (int64_t f = 0; f < num_frames; ++f) {
+      FeedAudioElements(renderer, element_ids, input_block);
+      benchmark::DoNotOptimize(renderer.Render(&output_block));
+    }
+  }
+
+  SetAudioMetrics(state, num_frames, frame_size, sample_rate);
+}
+
+// Executes a benchmark render loop with per-frame moving object metadata drawn
+// from a precomputed `trajectory` indexed `[step][element_idx]`.
+void RunTrajectoryRenderLoop(
+    benchmark::State& state, RendererInstance& renderer,
+    roar_audio_block_t& input_block, roar_audio_block_t& output_block,
+    absl::Span<const uint32_t> element_ids,
+    absl::Span<const std::vector<roar_metadata_t>> trajectory,
+    int64_t num_frames, uint32_t frame_size = kDefaultFrameSize,
+    uint32_t sample_rate = kDefaultSampleRate) {
+  ABSL_CHECK_GE(trajectory.size(), 2u);
+  for (const auto& step_metadatas : trajectory) {
+    ABSL_CHECK_EQ(step_metadatas.size(), element_ids.size());
+  }
+
+  const size_t output_samples = static_cast<size_t>(output_block.channels) *
+                                output_block.samples_per_channel;
+
+  // Two-frame warm-up across distinct trajectory steps.
+  for (size_t step = 0; step < 2; ++step) {
+    std::fill_n(output_block.data, output_samples, 0.0f);
+    for (size_t i = 0; i < element_ids.size(); ++i) {
+      ABSL_CHECK_EQ(
+          renderer.UpdateAudioElementData(element_ids[i], &input_block), 0);
+      ABSL_CHECK_EQ(renderer.UpdateAudioElementMetadata(element_ids[i],
+                                                        trajectory[step][i]),
+                    0);
+    }
+    ABSL_CHECK_EQ(renderer.Render(&output_block), 0);
+  }
+  ABSL_CHECK(
+      HasNonZeroSample(absl::MakeConstSpan(output_block.data, output_samples)));
+
+  const size_t num_steps = trajectory.size();
+  for (auto unused : state) {
+    for (int64_t f = 0; f < num_frames; ++f) {
+      const auto& step_metadatas = trajectory[f % num_steps];
+      for (size_t i = 0; i < element_ids.size(); ++i) {
+        renderer.UpdateAudioElementData(element_ids[i], &input_block);
+        renderer.UpdateAudioElementMetadata(element_ids[i], step_metadatas[i]);
       }
       benchmark::DoNotOptimize(renderer.Render(&output_block));
     }
@@ -371,28 +465,33 @@ void RenderStaticObjectsToBinaural(benchmark::State& state,
   const int group_id = renderer->AddAudioGroup();
   ABSL_CHECK_GE(group_id, 0);
 
-  const auto metadatas = CreateObjectPairMetadatas(kNumPairs);
   auto input = AudioBlock::CreateInput(/*channels=*/2);
   auto element_cfg = CreateObjectConfig();
   AddWorldLockedParameter(element_cfg);
-  const auto element_ids = SetupObjectElements(
-      *renderer, group_id, kNumPairs, element_cfg, &input.block, metadatas);
+  const auto element_ids = SetupObjectElements(*renderer, group_id, kNumPairs,
+                                               element_cfg, &input.block);
+  const auto warmup_metadatas =
+      CreateObjectPairMetadatas(kNumPairs, 2 * kDefaultFrameSize);
+  const auto iteration_metadatas = CreateObjectPairMetadatas(
+      kNumPairs, static_cast<uint32_t>(num_frames) * kDefaultFrameSize);
 
   auto output = AudioBlock::CreateOutput(kOutputChannels);
-  RunRenderLoop(state, *renderer, element_ids, input.block, output.block,
-                num_frames);
+  RunStaticObjectRenderLoop(state, *renderer, element_ids, input.block,
+                            output.block, warmup_metadatas, iteration_metadatas,
+                            num_frames);
 }
 BENCHMARK_CAPTURE(RenderStaticObjectsToBinaural, oar, RendererEngine::kOar)
     ->Arg(100);
 BENCHMARK_CAPTURE(RenderStaticObjectsToBinaural, roar, RendererEngine::kRoar)
     ->Arg(100);
 
-// World-locked object-based input (8 pairs / 16 objects) with dynamic metadata
-// updates per frame.
+// World-locked object-based input (8 pairs / 16 objects) with moving per-frame
+// trajectories rendered to binaural (OBR backend).
 void RenderDynamicObjectsToBinaural(benchmark::State& state,
                                     RendererEngine engine) {
   const int64_t num_frames = state.range(0);
   constexpr size_t kNumPairs = 8;
+  constexpr size_t kNumTrajectorySteps = 16;
   constexpr uint32_t kOutputChannels = 2;  // Binaural
 
   const roar_config_t config = {
@@ -406,16 +505,17 @@ void RenderDynamicObjectsToBinaural(benchmark::State& state,
   const int group_id = renderer->AddAudioGroup();
   ABSL_CHECK_GE(group_id, 0);
 
-  const auto metadatas = CreateObjectPairMetadatas(kNumPairs);
   auto input = AudioBlock::CreateInput(/*channels=*/2);
   auto element_cfg = CreateObjectConfig();
   AddWorldLockedParameter(element_cfg);
-  const auto element_ids = SetupObjectElements(
-      *renderer, group_id, kNumPairs, element_cfg, &input.block, metadatas);
+  const auto element_ids = SetupObjectElements(*renderer, group_id, kNumPairs,
+                                               element_cfg, &input.block);
+  const auto trajectory = CreateMovingObjectPairTrajectoryUnitDistance(
+      kNumPairs, kNumTrajectorySteps);
 
   auto output = AudioBlock::CreateOutput(kOutputChannels);
-  RunDynamicRenderLoop(state, *renderer, input.block, output.block, element_ids,
-                       metadatas, num_frames);
+  RunTrajectoryRenderLoop(state, *renderer, input.block, output.block,
+                          element_ids, trajectory, num_frames);
 }
 BENCHMARK_CAPTURE(RenderDynamicObjectsToBinaural, oar, RendererEngine::kOar)
     ->Arg(100);
@@ -480,8 +580,8 @@ void Render4oaTo9_1_6(benchmark::State& state, RendererEngine engine) {
 BENCHMARK_CAPTURE(Render4oaTo9_1_6, oar, RendererEngine::kOar)->Arg(100);
 BENCHMARK_CAPTURE(Render4oaTo9_1_6, roar, RendererEngine::kRoar)->Arg(100);
 
-// Object-based input (8 pairs / 16 objects) rendered to 9.1.6 loudspeakers (OLR
-// backend).
+// Object-based input (8 pairs / 16 objects) at static positions rendered to
+// 9.1.6 loudspeakers (OLR backend).
 void RenderStaticObjectsTo9_1_6(benchmark::State& state,
                                 RendererEngine engine) {
   const int64_t num_frames = state.range(0);
@@ -499,27 +599,32 @@ void RenderStaticObjectsTo9_1_6(benchmark::State& state,
   const int group_id = renderer->AddAudioGroup();
   ABSL_CHECK_GE(group_id, 0);
 
-  const auto metadatas = CreateObjectPairMetadatas(kNumPairs);
   auto input = AudioBlock::CreateInput(/*channels=*/2);
-  const auto element_ids =
-      SetupObjectElements(*renderer, group_id, kNumPairs, CreateObjectConfig(),
-                          &input.block, metadatas);
+  const auto element_ids = SetupObjectElements(
+      *renderer, group_id, kNumPairs, CreateObjectConfig(), &input.block);
+  const auto warmup_metadatas =
+      CreateObjectPairMetadatas(kNumPairs, 2 * kDefaultFrameSize);
+  const auto iteration_metadatas = CreateObjectPairMetadatas(
+      kNumPairs, static_cast<uint32_t>(num_frames) * kDefaultFrameSize);
 
   auto output = AudioBlock::CreateOutput(kOutputChannels);
-  RunRenderLoop(state, *renderer, element_ids, input.block, output.block,
-                num_frames);
+  RunStaticObjectRenderLoop(state, *renderer, element_ids, input.block,
+                            output.block, warmup_metadatas, iteration_metadatas,
+                            num_frames);
 }
 BENCHMARK_CAPTURE(RenderStaticObjectsTo9_1_6, oar, RendererEngine::kOar)
     ->Arg(100);
 BENCHMARK_CAPTURE(RenderStaticObjectsTo9_1_6, roar, RendererEngine::kRoar)
     ->Arg(100);
 
-// Object-based input (8 pairs / 16 objects) rendered to 9.1.6 loudspeakers with
-// dynamic metadata updates.
+// Object-based input (8 pairs / 16 objects) orbiting at unit distance
+// (pure VBAP) rendered to 9.1.6 loudspeakers with per-frame position updates
+// (OLR backend).
 void RenderDynamicObjectsTo9_1_6(benchmark::State& state,
                                  RendererEngine engine) {
   const int64_t num_frames = state.range(0);
   constexpr size_t kNumPairs = 8;
+  constexpr size_t kNumTrajectorySteps = 16;
   constexpr uint32_t kOutputChannels = 16;  // 9.1.6
 
   const roar_config_t config = {
@@ -533,19 +638,100 @@ void RenderDynamicObjectsTo9_1_6(benchmark::State& state,
   const int group_id = renderer->AddAudioGroup();
   ABSL_CHECK_GE(group_id, 0);
 
-  const auto metadatas = CreateObjectPairMetadatas(kNumPairs);
   auto input = AudioBlock::CreateInput(/*channels=*/2);
-  const auto element_ids =
-      SetupObjectElements(*renderer, group_id, kNumPairs, CreateObjectConfig(),
-                          &input.block, metadatas);
+  const auto element_ids = SetupObjectElements(
+      *renderer, group_id, kNumPairs, CreateObjectConfig(), &input.block);
+  const auto trajectory = CreateMovingObjectPairTrajectoryUnitDistance(
+      kNumPairs, kNumTrajectorySteps);
 
   auto output = AudioBlock::CreateOutput(kOutputChannels);
-  RunDynamicRenderLoop(state, *renderer, input.block, output.block, element_ids,
-                       metadatas, num_frames);
+  RunTrajectoryRenderLoop(state, *renderer, input.block, output.block,
+                          element_ids, trajectory, num_frames);
 }
 BENCHMARK_CAPTURE(RenderDynamicObjectsTo9_1_6, oar, RendererEngine::kOar)
     ->Arg(100);
 BENCHMARK_CAPTURE(RenderDynamicObjectsTo9_1_6, roar, RendererEngine::kRoar)
+    ->Arg(100);
+
+// Object-based input (8 pairs / 16 objects) moving through near-field and
+// blended distance zones (0.0..1.0, exercising DBAP and VBAP+DBAP blending)
+// rendered to 9.1.6 loudspeakers (OLR backend).
+void RenderDynamicNearFieldObjectsTo9_1_6(benchmark::State& state,
+                                          RendererEngine engine) {
+  const int64_t num_frames = state.range(0);
+  constexpr size_t kNumPairs = 8;
+  constexpr size_t kNumTrajectorySteps = 16;
+  constexpr uint32_t kOutputChannels = 16;  // 9.1.6
+
+  const roar_config_t config = {
+      .target_layout = ck_roar_layout_916,
+      .samples_per_channel = kDefaultFrameSize,
+      .sampling_rate = kDefaultSampleRate,
+  };
+  auto renderer = RendererInstance::Create(engine, config);
+  ABSL_CHECK(renderer != nullptr);
+
+  const int group_id = renderer->AddAudioGroup();
+  ABSL_CHECK_GE(group_id, 0);
+
+  auto input = AudioBlock::CreateInput(/*channels=*/2);
+  const auto element_ids = SetupObjectElements(
+      *renderer, group_id, kNumPairs, CreateObjectConfig(), &input.block);
+  const auto trajectory = CreateMovingObjectPairTrajectoryVaryingDistance(
+      kNumPairs, kNumTrajectorySteps);
+
+  auto output = AudioBlock::CreateOutput(kOutputChannels);
+  RunTrajectoryRenderLoop(state, *renderer, input.block, output.block,
+                          element_ids, trajectory, num_frames);
+}
+BENCHMARK_CAPTURE(RenderDynamicNearFieldObjectsTo9_1_6, oar,
+                  RendererEngine::kOar)
+    ->Arg(100);
+BENCHMARK_CAPTURE(RenderDynamicNearFieldObjectsTo9_1_6, roar,
+                  RendererEngine::kRoar)
+    ->Arg(100);
+
+// Animated object-based input (8 pairs / 16 objects) processed at 128-sample
+// sub-frame resolution rendered to 9.1.6 loudspeakers (OLR backend).
+void RenderAnimatedObjectsSubframeTo9_1_6(benchmark::State& state,
+                                          RendererEngine engine) {
+  const int64_t num_frames = state.range(0);
+  constexpr size_t kNumPairs = 8;
+  constexpr uint32_t kOutputChannels = 16;  // 9.1.6
+  constexpr uint32_t kSubframeSamples = 128;
+
+  const roar_config_t config = {
+      .target_layout = ck_roar_layout_916,
+      .samples_per_channel = kDefaultFrameSize,
+      .sampling_rate = kDefaultSampleRate,
+  };
+  auto renderer = RendererInstance::Create(engine, config);
+  ABSL_CHECK(renderer != nullptr);
+
+  const int group_id = renderer->AddAudioGroup();
+  ABSL_CHECK_GE(group_id, 0);
+  ABSL_CHECK_EQ(renderer->SetMetadataUnitToProcess(
+                    ck_roar_metadata_object_positions, kSubframeSamples),
+                0);
+
+  auto input = AudioBlock::CreateInput(/*channels=*/2);
+  const auto element_ids = SetupObjectElements(
+      *renderer, group_id, kNumPairs, CreateObjectConfig(), &input.block);
+  const auto warmup_metadatas =
+      CreateAnimatedObjectPairMetadatas(kNumPairs, 2 * kDefaultFrameSize);
+  const auto iteration_metadatas = CreateAnimatedObjectPairMetadatas(
+      kNumPairs, static_cast<uint32_t>(num_frames) * kDefaultFrameSize);
+
+  auto output = AudioBlock::CreateOutput(kOutputChannels);
+  RunStaticObjectRenderLoop(state, *renderer, element_ids, input.block,
+                            output.block, warmup_metadatas, iteration_metadatas,
+                            num_frames);
+}
+BENCHMARK_CAPTURE(RenderAnimatedObjectsSubframeTo9_1_6, oar,
+                  RendererEngine::kOar)
+    ->Arg(100);
+BENCHMARK_CAPTURE(RenderAnimatedObjectsSubframeTo9_1_6, roar,
+                  RendererEngine::kRoar)
     ->Arg(100);
 
 // Stereo element rendered to stereo loudspeakers with constant gain updates.

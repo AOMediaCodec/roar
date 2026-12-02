@@ -61,6 +61,9 @@ class RendererInstance {
   // Enables or disables head tracking in the renderer.
   int EnableHeadTracking(bool enable);
 
+  // Configures the sub-frame metadata processing unit in samples.
+  int SetMetadataUnitToProcess(roar_metadata_type_t type, uint32_t samples);
+
   // Sets planar audio sample data for an audio element.
   int UpdateAudioElementData(uint32_t id, roar_audio_block_t* data);
 
@@ -107,17 +110,52 @@ void AddWorldLockedParameter(roar_audio_element_config_t& config);
 std::vector<roar_metadata_t> CreateObjectPairMetadatas(
     size_t num_pairs, uint32_t frame_size = kDefaultFrameSize);
 
+// Generates a `num_steps`-frame trajectory of polar position metadata at unit
+// distance (1.0) for `num_pairs` (2 objects per pair), indexed as
+// `[step][pair_idx]`.
+//
+// `num_steps` must be > 0; `frame_size` sets the metadata duration per step in
+// samples. Azimuth advances smoothly around 360 degrees and elevations stay
+// within [0, 30] degrees so 9.1.6 rendering remains in pure VBAP without
+// out-of-layer elevation projection blending into DBAP.
+std::vector<std::vector<roar_metadata_t>>
+CreateMovingObjectPairTrajectoryUnitDistance(
+    size_t num_pairs, size_t num_steps,
+    uint32_t frame_size = kDefaultFrameSize);
+
+// Generates a `num_steps`-frame trajectory of polar position metadata with
+// varying distances for `num_pairs` (2 objects per pair), indexed as
+// `[step][pair_idx]`.
+//
+// `num_steps` must be > 0; `frame_size` sets the metadata duration per step in
+// samples. Azimuth advances smoothly around 360 degrees, elevations sweep
+// [-15, 45] degrees, and distances cycle across pure DBAP (0.0), blended zones,
+// and pure VBAP (1.0).
+std::vector<std::vector<roar_metadata_t>>
+CreateMovingObjectPairTrajectoryVaryingDistance(
+    size_t num_pairs, size_t num_steps,
+    uint32_t frame_size = kDefaultFrameSize);
+
+// Generates linear animated polar metadata for `num_pairs` (2 objects per pair)
+// sweeping azimuth, elevation, and distance over `duration` samples.
+std::vector<roar_metadata_t> CreateAnimatedObjectPairMetadatas(
+    size_t num_pairs, uint32_t duration);
+
 // Generates a sequence of head rotation metadata quaternions.
 std::vector<roar_metadata_t> CreateHeadRotationMetadatas(
     uint32_t frame_size = kDefaultFrameSize);
 
+// Returns true if any sample in `samples` is non-zero.
+bool HasNonZeroSample(absl::Span<const float> samples);
+
 // Registers `num_pairs` object audio elements into `renderer`, associates their
-// initial metadata and input blocks, and returns the registered element IDs.
+// optional initial metadata (skipped when `metadatas` is empty) and input
+// blocks, and returns the registered element IDs.
 std::vector<uint32_t> SetupObjectElements(
     RendererInstance& renderer, int group_id, size_t num_pairs,
     const roar_audio_element_config_t& element_cfg,
     roar_audio_block_t* input_block,
-    absl::Span<const roar_metadata_t> metadatas);
+    absl::Span<const roar_metadata_t> metadatas = {});
 
 }  // namespace roar_equivalence_testing
 
