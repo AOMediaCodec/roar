@@ -10,224 +10,209 @@
 
 #![forbid(unsafe_code)]
 
-//! Partitioned FFT overlap-add FIR (finite impulse response) convolution filter.
+//! Stereo partitioned FFT overlap-add FIR (finite impulse response) convolution filter.
 //!
-//! Breaks up long FIR filters into time/frequency chunks to operate with low latency.
+//! Breaks up long binaural FIR filter kernels into fixed-size frequency-domain partitions so
+//! convolution runs with single-block latency.
 
-use super::dsp_utils::ceil_to_multiple_of_frames_per_buffer;
+use super::dsp_utils::{
+    ceil_to_multiple_of_frames_per_buffer, freq_domain_stereo_convolution_accumulate,
+};
 use super::fft_manager::FftManager;
 use crate::common::audio_buffer::{AudioBuffer, ChannelView, ChannelViewMut};
 use crate::renderer::obr::common::constants::NUM_MONO_CHANNELS;
 
-/// Overlap-add partitioned FFT convolving filter.
+/// Stereo overlap-add partitioned FFT convolving filter.
 ///
-/// Splits long FIR filter impulse responses into smaller block partitions, performing convolving
-/// operations in the frequency domain. This allows low-latency rendering of large filter sets
-/// (such as head-related impulse responses, HRIRs).
+/// Convolves a single frequency-domain input stream against a pair of time-domain FIR filter
+/// **kernels** (the left- and right-ear impulse responses, such as spherical-harmonic HRIRs) while
+/// sharing one frequency-domain input delay line across both ears.
+///
+/// To keep processing latency equal to one input block (`frames_per_buffer`) even for long
+/// impulse responses, each kernel is split into consecutive `frames_per_buffer`-sample segments
+/// called **partitions** (`P = ceil(kernel_len / frames_per_buffer)`). Each partition is
+/// zero-padded, pre-scaled by `1 / fft_size`, and transformed into an `fft_size`-point spectrum at
+/// construction. On every block, the filter stores the incoming input spectrum in a `P`-slot
+/// circular delay line and accumulates the pointwise complex products of the `P` most recent input
+/// blocks with the corresponding `P` left and right kernel partitions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartitionedFftFilter {
     /// Number of points in the FFT (double the next power-of-two of `frames_per_buffer`),
-    /// defining the length of each frequency-domain channel.
+    /// defining the length of each frequency-domain spectrum.
     fft_size: usize,
-    /// Number of audio samples per input block.
-    frames_per_buffer: usize,
-    /// Maximum supported filter length in samples, bounding buffer capacity for dynamic resizing.
-    max_filter_size: usize,
-    /// Maximum number of partitions allocated in the frequency-domain buffers.
-    max_num_partitions: usize,
-    /// Active time-domain filter length in samples (rounded up to a multiple of
-    /// `frames_per_buffer`).
-    filter_size: usize,
-    /// Active number of partitions (`filter_size / frames_per_buffer`) convolved during rendering.
+    /// Number of partitions (`ceil(kernel_len / frames_per_buffer)`) convolved per block.
     num_partitions: usize,
-    /// Frequency-domain spectra for each partition of the impulse response kernel ($H_0 \dots
-    /// H_{P-1}$).
-    kernel_freq_domain_buffer: AudioBuffer,
-    /// Ring-buffer index into `freq_domain_buffer` pointing to the current (most recent) input
-    /// block.
+    /// Frequency-domain spectra for each partition of the Left-ear kernel, pre-scaled by
+    /// `1.0 / fft_size`.
+    kernel_l_freq_partitions: AudioBuffer,
+    /// Frequency-domain spectra for each partition of the Right-ear kernel, pre-scaled by
+    /// `1.0 / fft_size`.
+    kernel_r_freq_partitions: AudioBuffer,
+    /// Ring-buffer index into `input_freq_history` pointing to the slot for the next input block.
     curr_front_buffer: usize,
-    /// Circular history buffer storing the frequency-domain spectra of the last $P$ input blocks
-    /// ($X_m \dots X_{m-(P-1)}$).
-    freq_domain_buffer: AudioBuffer,
-    /// Pre-allocated single-channel scratch buffer used to zero-pad time-domain kernel chunks
-    /// before FFT transformation.
-    temp_kernel_chunk_buffer: AudioBuffer,
+    /// Circular history buffer storing the frequency-domain spectra of the last `num_partitions`
+    /// input blocks, shared across both ears.
+    input_freq_history: AudioBuffer,
 }
 
 impl PartitionedFftFilter {
-    /// Pre-allocates memory for a filter where the target size equals the maximum supported size.
+    /// Constructs a fixed-size stereo filter from the Left- and Right-ear time-domain kernels.
     ///
     /// # Parameters
-    /// * `filter_size` - Length of the time-domain filter in samples.
-    /// * `frames_per_buffer` - Number of audio samples per processing block.
-    /// * `fft_manager` - FFT manager providing the configured FFT size.
-    pub fn new_constant_size(
-        filter_size: usize,
-        frames_per_buffer: usize,
-        fft_manager: &FftManager,
-    ) -> Self {
-        Self::new(filter_size, frames_per_buffer, filter_size, fft_manager)
-    }
-
-    /// Pre-allocates memory based on the `max_filter_size` and initial `filter_size`.
-    ///
-    /// # Parameters
-    /// * `filter_size` - Initial length of the time-domain filter in samples.
-    /// * `frames_per_buffer` - Number of audio samples per processing block.
-    /// * `max_filter_size` - Maximum filter length in samples to accommodate dynamic resizing.
-    /// * `fft_manager` - FFT manager providing the configured FFT size.
+    /// * `kernel_l` - Left-ear time-domain FIR impulse response (must be non-empty).
+    /// * `kernel_r` - Right-ear time-domain FIR impulse response (must match `kernel_l.size()`).
+    /// * `frames_per_buffer` - Number of time-domain samples per input block (must be in
+    ///   `1..=fft_size / 2`).
+    /// * `fft_manager` - FFT manager providing the configured `fft_size` and forward transforms.
     pub fn new(
-        filter_size: usize,
+        kernel_l: &ChannelView<'_>,
+        kernel_r: &ChannelView<'_>,
         frames_per_buffer: usize,
-        max_filter_size: usize,
-        fft_manager: &FftManager,
+        fft_manager: &mut FftManager,
     ) -> Self {
         let fft_size = fft_manager.get_fft_size();
-        let chunk_size = fft_size / 2;
-        assert!(frames_per_buffer <= chunk_size);
-        assert!(filter_size <= max_filter_size);
+        assert!(frames_per_buffer > 0 && frames_per_buffer <= fft_size / 2);
+        assert!(kernel_l.size() > 0);
+        assert_eq!(kernel_l.size(), kernel_r.size());
 
-        let max_filter_size =
-            ceil_to_multiple_of_frames_per_buffer(max_filter_size, frames_per_buffer);
-        let max_num_partitions = max_filter_size / frames_per_buffer;
-        let filter_size = ceil_to_multiple_of_frames_per_buffer(filter_size, frames_per_buffer);
+        let filter_size = ceil_to_multiple_of_frames_per_buffer(kernel_l.size(), frames_per_buffer);
         let num_partitions = filter_size / frames_per_buffer;
+        let mut temp_kernel_chunk_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, frames_per_buffer);
+        let mut kernel_l_freq_partitions = AudioBuffer::new(num_partitions, fft_size);
+        let mut kernel_r_freq_partitions = AudioBuffer::new(num_partitions, fft_size);
 
-        let mut filter = Self {
-            fft_size,
+        Self::transform_kernel_into_freq_buffer(
+            kernel_l,
             frames_per_buffer,
-            max_filter_size,
-            max_num_partitions,
-            filter_size,
+            fft_size,
             num_partitions,
-            kernel_freq_domain_buffer: AudioBuffer::new(max_num_partitions, fft_size),
+            &mut temp_kernel_chunk_buffer,
+            &mut kernel_l_freq_partitions,
+            fft_manager,
+        );
+        Self::transform_kernel_into_freq_buffer(
+            kernel_r,
+            frames_per_buffer,
+            fft_size,
+            num_partitions,
+            &mut temp_kernel_chunk_buffer,
+            &mut kernel_r_freq_partitions,
+            fft_manager,
+        );
+
+        // `AudioBuffer::new` zero-initializes its backing storage, so no `.clear()` pass is needed.
+        Self {
+            fft_size,
+            num_partitions,
+            kernel_l_freq_partitions,
+            kernel_r_freq_partitions,
             curr_front_buffer: 0,
-            freq_domain_buffer: AudioBuffer::new(max_num_partitions, fft_size),
-            temp_kernel_chunk_buffer: AudioBuffer::new(NUM_MONO_CHANNELS, frames_per_buffer),
-        };
-        assert_eq!(filter.num_partitions * filter.frames_per_buffer, filter.filter_size);
-        assert_eq!(filter.max_num_partitions * filter.frames_per_buffer, filter.max_filter_size);
-        filter.clear();
-        filter
-    }
-
-    /// Resets all partition buffers and convolving history to zero.
-    pub fn clear(&mut self) {
-        for i in 0..self.num_partitions {
-            self.kernel_freq_domain_buffer.channel_mut(i).clear();
-            self.freq_domain_buffer.channel_mut(i).clear();
+            input_freq_history: AudioBuffer::new(num_partitions, fft_size),
         }
     }
 
-    /// Adjusts `num_partitions` and resizes valid frequency-domain partition ranges.
+    /// Performs fused stereo frequency-domain partitioned convolution of `input` against both Left
+    /// and Right ear filter kernels, accumulating the results into `accumulator_l` and
+    /// `accumulator_r`.
+    ///
+    /// Inserts `input` once into the shared circular frequency-domain delay line and reads each
+    /// historical input partition once to accumulate both ears simultaneously. Does not perform
+    /// IFFT or overlap-add.
     ///
     /// # Parameters
-    /// * `new_filter_size` - New length of the time-domain filter in samples.
-    pub fn reset_freq_domain_buffers(&mut self, new_filter_size: usize) {
-        assert!(new_filter_size > 0);
-        self.filter_size =
-            ceil_to_multiple_of_frames_per_buffer(new_filter_size, self.frames_per_buffer);
-        assert!(self.filter_size <= self.max_filter_size);
-
-        let old_num_partitions = self.num_partitions;
-        self.num_partitions = self.filter_size / self.frames_per_buffer;
-        let min_num_partitions = old_num_partitions.min(self.num_partitions);
-
-        if self.curr_front_buffer > 0 {
-            let mut temp = AudioBuffer::new(min_num_partitions, self.fft_size);
-            for i in 0..min_num_partitions {
-                let idx = (self.curr_front_buffer + i) % old_num_partitions;
-                let src = self.freq_domain_buffer.channel(idx);
-                temp.channel_mut(i).as_mut_slice().copy_from_slice(src.as_slice());
-            }
-            for i in 0..min_num_partitions {
-                let src = temp.channel(i);
-                self.freq_domain_buffer
-                    .channel_mut(i)
-                    .as_mut_slice()
-                    .copy_from_slice(src.as_slice());
-            }
-            self.curr_front_buffer = 0;
-        }
-
-        for i in old_num_partitions..self.num_partitions {
-            self.freq_domain_buffer.channel_mut(i).clear();
-        }
-    }
-
-    /// Initialises the FIR filter partitions from a time-domain `kernel`.
-    ///
-    /// # Parameters
-    /// * `kernel` - Time-domain filter impulse response.
-    /// * `fft_manager` - FFT manager used to transform each partition into the frequency domain.
-    pub fn set_time_domain_kernel(
-        &mut self,
-        kernel: &ChannelView<'_>,
-        fft_manager: &mut FftManager,
-    ) {
-        let new_num_partitions =
-            ceil_to_multiple_of_frames_per_buffer(kernel.size(), self.frames_per_buffer)
-                / self.frames_per_buffer;
-
-        for partition in 0..new_num_partitions {
-            assert!(partition * self.frames_per_buffer <= kernel.size());
-            let offset = partition * self.frames_per_buffer;
-            let num_frames_to_copy = (kernel.size() - offset).min(self.frames_per_buffer);
-
-            {
-                let mut padded = self.temp_kernel_chunk_buffer.channel_mut(0);
-                let slice = padded.as_mut_slice();
-                slice[..num_frames_to_copy]
-                    .copy_from_slice(&kernel.as_slice()[offset..offset + num_frames_to_copy]);
-                for sample in slice[num_frames_to_copy..self.frames_per_buffer].iter_mut() {
-                    *sample = 0.0;
-                }
-            }
-
-            let src = self.temp_kernel_chunk_buffer.channel(0);
-            let mut dst = self.kernel_freq_domain_buffer.channel_mut(partition);
-            fft_manager.freq_from_time_domain(&src, &mut dst);
-        }
-
-        if new_num_partitions != self.num_partitions {
-            let new_filter_size = new_num_partitions * self.frames_per_buffer;
-            self.reset_freq_domain_buffers(new_filter_size);
-        }
-    }
-
-    /// Performs frequency-domain partitioned convolution of `input` with this filter kernel,
-    /// adding the frequency-domain result onto `accumulator`.
-    ///
-    /// Updates the internal frequency-domain input history without performing an IFFT or
-    /// overlap-add.
-    ///
-    /// # Parameters
-    /// * `input` - Frequency-domain input channel (`fft_size` samples long).
-    /// * `accumulator` - Frequency-domain accumulator channel (`fft_size` samples long) onto which
-    ///   the convolved frequency-domain partitions are accumulated.
-    /// * `fft_manager` - FFT manager providing frequency-domain convolution.
+    /// * `input` - Frequency-domain input spectrum (`fft_size` samples long).
+    /// * `accumulator_l` - Left-ear frequency-domain accumulator (`fft_size` samples long).
+    /// * `accumulator_r` - Right-ear frequency-domain accumulator (`fft_size` samples long).
     pub fn filter_and_accumulate(
         &mut self,
         input: &ChannelView<'_>,
-        accumulator: &mut ChannelViewMut<'_>,
-        fft_manager: &FftManager,
+        accumulator_l: &mut ChannelViewMut<'_>,
+        accumulator_r: &mut ChannelViewMut<'_>,
     ) {
         assert_eq!(input.size(), self.fft_size);
-        assert_eq!(accumulator.size(), self.fft_size);
+        assert_eq!(accumulator_l.size(), self.fft_size);
+        assert_eq!(accumulator_r.size(), self.fft_size);
         {
-            let mut dest = self.freq_domain_buffer.channel_mut(self.curr_front_buffer);
+            let mut dest = self.input_freq_history.channel_mut(self.curr_front_buffer);
             dest.as_mut_slice().copy_from_slice(input.as_slice());
         }
 
-        for i in 0..self.num_partitions {
-            let modulo_idx = (self.curr_front_buffer + i) % self.num_partitions;
-            let src_a = self.freq_domain_buffer.channel(modulo_idx);
-            let src_b = self.kernel_freq_domain_buffer.channel(i);
-            fft_manager.freq_domain_convolution(&src_a, &src_b, accumulator);
+        let acc_l_slice = accumulator_l.as_mut_slice();
+        let acc_r_slice = accumulator_r.as_mut_slice();
+        // Split the circular delay-line traversal into two contiguous index ranges
+        // (`curr_front_buffer..num_partitions` and `0..curr_front_buffer`) to avoid integer
+        // modulo division on every partition iteration.
+        let first_part_len = self.num_partitions - self.curr_front_buffer;
+        for i in 0..first_part_len {
+            let src_in = self.input_freq_history.channel(self.curr_front_buffer + i);
+            let kernel_l = self.kernel_l_freq_partitions.channel(i);
+            let kernel_r = self.kernel_r_freq_partitions.channel(i);
+            freq_domain_stereo_convolution_accumulate(
+                src_in.as_slice(),
+                kernel_l.as_slice(),
+                kernel_r.as_slice(),
+                acc_l_slice,
+                acc_r_slice,
+            );
+        }
+        for i in first_part_len..self.num_partitions {
+            let src_in = self.input_freq_history.channel(i - first_part_len);
+            let kernel_l = self.kernel_l_freq_partitions.channel(i);
+            let kernel_r = self.kernel_r_freq_partitions.channel(i);
+            freq_domain_stereo_convolution_accumulate(
+                src_in.as_slice(),
+                kernel_l.as_slice(),
+                kernel_r.as_slice(),
+                acc_l_slice,
+                acc_r_slice,
+            );
         }
 
-        self.curr_front_buffer =
-            (self.curr_front_buffer + self.num_partitions - 1) % self.num_partitions;
+        self.curr_front_buffer = if self.curr_front_buffer == 0 {
+            self.num_partitions - 1
+        } else {
+            self.curr_front_buffer - 1
+        };
+    }
+
+    /// Slices a time-domain `kernel` into `num_partitions` chunks, pre-scales each sample by
+    /// `1.0 / fft_size` to absorb the inverse FFT normalization factor, and transforms each chunk
+    /// into `out_freq_buffer`.
+    fn transform_kernel_into_freq_buffer(
+        kernel: &ChannelView<'_>,
+        frames_per_buffer: usize,
+        fft_size: usize,
+        num_partitions: usize,
+        temp_kernel_chunk_buffer: &mut AudioBuffer,
+        out_freq_buffer: &mut AudioBuffer,
+        fft_manager: &mut FftManager,
+    ) {
+        // Pre-scaling the kernel by `1.0 / fft_size` (an exact power of two) eliminates per-bin
+        // scaling multiplications inside the real-time partition convolution loop while preserving
+        // IEEE-754 mantissa precision.
+        let scale = 1.0 / (fft_size as f32);
+        let kernel_slice = kernel.as_slice();
+        for partition in 0..num_partitions {
+            assert!(partition * frames_per_buffer <= kernel.size());
+            let offset = partition * frames_per_buffer;
+            let num_frames_to_copy = (kernel.size() - offset).min(frames_per_buffer);
+
+            {
+                let mut padded = temp_kernel_chunk_buffer.channel_mut(0);
+                let slice = padded.as_mut_slice();
+                for (dst_sample, &src_sample) in slice[..num_frames_to_copy]
+                    .iter_mut()
+                    .zip(&kernel_slice[offset..offset + num_frames_to_copy])
+                {
+                    *dst_sample = src_sample * scale;
+                }
+                slice[num_frames_to_copy..frames_per_buffer].fill(0.0);
+            }
+
+            let src = temp_kernel_chunk_buffer.channel(0);
+            let mut dst = out_freq_buffer.channel_mut(partition);
+            fft_manager.freq_from_time_domain(&src, &mut dst);
+        }
     }
 }
 
@@ -241,29 +226,32 @@ mod test {
     use googletest::prelude::*;
 
     const FFT_EPSILON: f32 = 1e-3;
-    const LENGTH: usize = 32;
+    const BASE_FILTER_LENGTH: usize = 32;
 
-    /// Test harness managing frequency accumulation, IFFT, and overlap-add for unit testing
-    /// `PartitionedFftFilter`.
-    struct TestFilterRunner {
+    /// Test harness managing stereo frequency accumulation, IFFT, and overlap-add for unit
+    /// testing `PartitionedFftFilter`.
+    struct TestStereoFilterRunner {
         filter: PartitionedFftFilter,
-        freq_domain_accumulator: AudioBuffer,
-        filtered_time_domain_buffers: AudioBuffer,
+        freq_accumulator_l: AudioBuffer,
+        freq_accumulator_r: AudioBuffer,
+        filtered_time_buffers_l: AudioBuffer,
+        filtered_time_buffers_r: AudioBuffer,
         temp_zeropad_buffer: AudioBuffer,
         buffer_selector: usize,
         chunk_size: usize,
         frames_per_buffer: usize,
     }
 
-    impl TestFilterRunner {
-        fn new(filter: PartitionedFftFilter) -> Self {
+    impl TestStereoFilterRunner {
+        fn new(filter: PartitionedFftFilter, frames_per_buffer: usize) -> Self {
             let fft_size = filter.fft_size;
             let chunk_size = fft_size / 2;
-            let frames_per_buffer = filter.frames_per_buffer;
             Self {
                 filter,
-                freq_domain_accumulator: AudioBuffer::new(NUM_MONO_CHANNELS, fft_size),
-                filtered_time_domain_buffers: AudioBuffer::new(NUM_STEREO_CHANNELS, fft_size),
+                freq_accumulator_l: AudioBuffer::new(NUM_MONO_CHANNELS, fft_size),
+                freq_accumulator_r: AudioBuffer::new(NUM_MONO_CHANNELS, fft_size),
+                filtered_time_buffers_l: AudioBuffer::new(NUM_STEREO_CHANNELS, fft_size),
+                filtered_time_buffers_r: AudioBuffer::new(NUM_STEREO_CHANNELS, fft_size),
                 temp_zeropad_buffer: AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size),
                 buffer_selector: 0,
                 chunk_size,
@@ -271,39 +259,22 @@ mod test {
             }
         }
 
-        fn set_time_domain_kernel(
-            &mut self,
-            kernel: &ChannelView<'_>,
-            fft_manager: &mut FftManager,
-        ) {
-            self.filter.set_time_domain_kernel(kernel, fft_manager);
-        }
-
-        fn filter_and_get_output(
-            &mut self,
-            input: &ChannelView<'_>,
-            fft_manager: &mut FftManager,
+        fn overlap_add(
+            time_buffers: &AudioBuffer,
+            curr_buffer: usize,
+            prev_buffer: usize,
+            frames_per_buffer: usize,
+            chunk_size: usize,
+            temp_zeropad_buffer: &mut AudioBuffer,
             output: &mut ChannelViewMut<'_>,
         ) {
-            self.freq_domain_accumulator.clear();
-            let mut acc = self.freq_domain_accumulator.channel_mut(0);
-            self.filter.filter_and_accumulate(input, &mut acc, fft_manager);
-
-            self.buffer_selector = (self.buffer_selector + 1) % NUM_STEREO_CHANNELS;
-            let acc_src = self.freq_domain_accumulator.channel(0);
-            let mut time_dst = self.filtered_time_domain_buffers.channel_mut(self.buffer_selector);
-            fft_manager.time_from_freq_domain(&acc_src, &mut time_dst);
-
-            let curr_buffer = self.buffer_selector;
-            let prev_buffer = (self.buffer_selector + 1) % NUM_STEREO_CHANNELS;
-            let curr = self.filtered_time_domain_buffers.channel(curr_buffer);
-            let prev = self.filtered_time_domain_buffers.channel(prev_buffer);
+            let curr = time_buffers.channel(curr_buffer);
+            let prev = time_buffers.channel(prev_buffer);
             let curr_slice = curr.as_slice();
             let prev_slice = prev.as_slice();
 
-            if self.frames_per_buffer == self.chunk_size {
+            if frames_per_buffer == chunk_size {
                 let out_slice = output.as_mut_slice();
-                let chunk_size = self.chunk_size;
                 for ((out, &c), &p) in out_slice[..chunk_size]
                     .iter_mut()
                     .zip(curr_slice.iter())
@@ -312,18 +283,60 @@ mod test {
                     *out = c + p;
                 }
             } else {
-                let mut temp_ch = self.temp_zeropad_buffer.channel_mut(0);
+                let mut temp_ch = temp_zeropad_buffer.channel_mut(0);
                 let temp_slice = temp_ch.as_mut_slice();
-                let fpb = self.frames_per_buffer;
-                for ((temp, &c), &p) in temp_slice[..fpb]
+                for ((temp, &c), &p) in temp_slice[..frames_per_buffer]
                     .iter_mut()
                     .zip(curr_slice.iter())
-                    .zip(prev_slice[fpb..].iter())
+                    .zip(prev_slice[frames_per_buffer..].iter())
                 {
                     *temp = c + p;
                 }
-                output.as_mut_slice().copy_from_slice(&temp_slice[..fpb]);
+                output.as_mut_slice().copy_from_slice(&temp_slice[..frames_per_buffer]);
             }
+        }
+
+        fn filter_and_get_output(
+            &mut self,
+            input: &ChannelView<'_>,
+            fft_manager: &mut FftManager,
+            output_l: &mut ChannelViewMut<'_>,
+            output_r: &mut ChannelViewMut<'_>,
+        ) {
+            self.freq_accumulator_l.clear();
+            self.freq_accumulator_r.clear();
+            let mut acc_l = self.freq_accumulator_l.channel_mut(0);
+            let mut acc_r = self.freq_accumulator_r.channel_mut(0);
+            self.filter.filter_and_accumulate(input, &mut acc_l, &mut acc_r);
+
+            self.buffer_selector = (self.buffer_selector + 1) % NUM_STEREO_CHANNELS;
+            let acc_l_src = self.freq_accumulator_l.channel(0);
+            let mut time_l_dst = self.filtered_time_buffers_l.channel_mut(self.buffer_selector);
+            fft_manager.time_from_freq_domain(&acc_l_src, &mut time_l_dst);
+            let acc_r_src = self.freq_accumulator_r.channel(0);
+            let mut time_r_dst = self.filtered_time_buffers_r.channel_mut(self.buffer_selector);
+            fft_manager.time_from_freq_domain(&acc_r_src, &mut time_r_dst);
+
+            let curr_buffer = self.buffer_selector;
+            let prev_buffer = (self.buffer_selector + 1) % NUM_STEREO_CHANNELS;
+            Self::overlap_add(
+                &self.filtered_time_buffers_l,
+                curr_buffer,
+                prev_buffer,
+                self.frames_per_buffer,
+                self.chunk_size,
+                &mut self.temp_zeropad_buffer,
+                output_l,
+            );
+            Self::overlap_add(
+                &self.filtered_time_buffers_r,
+                curr_buffer,
+                prev_buffer,
+                self.frames_per_buffer,
+                self.chunk_size,
+                &mut self.temp_zeropad_buffer,
+                output_r,
+            );
         }
     }
 
@@ -334,10 +347,6 @@ mod test {
         if delay_samples < output.len() {
             output[delay_samples] = 1.0;
         }
-    }
-
-    fn generate_silence(output: &mut [f32]) {
-        output.fill(0.0);
     }
 
     fn generate_increasing_signal(output: &mut [f32]) {
@@ -355,88 +364,68 @@ mod test {
         }
     }
 
-    fn process_filter_with_impulse_signal(
-        runner: &mut TestFilterRunner,
-        fft_manager: &mut FftManager,
-        zeros_iteration: usize,
-        output_signal: &mut Vec<f32>,
-    ) {
-        let mut signal_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, LENGTH);
-        generate_dirac_impulse_filter(0, signal_buffer.channel_mut(0).as_mut_slice());
-        let mut output_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, LENGTH);
-        let mut freq_domain_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, LENGTH * 2);
-
-        fft_manager.freq_from_time_domain(
-            &signal_buffer.channel(0),
-            &mut freq_domain_buffer.channel_mut(0),
-        );
-        runner.filter_and_get_output(
-            &freq_domain_buffer.channel(0),
-            fft_manager,
-            &mut output_buffer.channel_mut(0),
-        );
-        output_signal.extend_from_slice(output_buffer.channel(0).as_slice());
-
-        generate_silence(signal_buffer.channel_mut(0).as_mut_slice());
-        for _ in 0..zeros_iteration {
-            fft_manager.freq_from_time_domain(
-                &signal_buffer.channel(0),
-                &mut freq_domain_buffer.channel_mut(0),
-            );
-            runner.filter_and_get_output(
-                &freq_domain_buffer.channel(0),
-                fft_manager,
-                &mut output_buffer.channel_mut(0),
-            );
-            output_signal.extend_from_slice(output_buffer.channel(0).as_slice());
-        }
-    }
-
     // ===== Test Cases =====
 
-    /// Verifies that filter_and_accumulate accumulates onto existing data rather than overwriting.
+    /// Verifies that `filter_and_accumulate` adds onto existing left and right accumulators rather
+    /// than overwriting them.
     #[gtest]
-    fn filter_and_accumulate_accumulates_onto_existing_accumulator() {
+    fn filter_and_accumulate_accumulates_onto_existing_accumulators() {
         let buffer_size = 16;
         let mut fft_manager = FftManager::new(buffer_size);
         let fft_size = fft_manager.get_fft_size();
-
-        let mut kernel = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_size);
-        kernel.channel_mut(0).as_mut_slice()[0] = 1.0;
-        let mut filter =
-            PartitionedFftFilter::new(buffer_size, buffer_size, buffer_size, &fft_manager);
-        filter.set_time_domain_kernel(&kernel.channel(0), &mut fft_manager);
-
+        let mut kernel_l = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_size);
+        let mut kernel_r = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_size);
+        kernel_l.channel_mut(0).as_mut_slice()[0] = 1.0;
+        kernel_r.channel_mut(0).as_mut_slice()[0] = -2.0;
+        let mut filter = PartitionedFftFilter::new(
+            &kernel_l.channel(0),
+            &kernel_r.channel(0),
+            buffer_size,
+            &mut fft_manager,
+        );
         let mut input_time = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_size);
         input_time.channel_mut(0).as_mut_slice()[0] = 2.0;
         let mut input_freq = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
         fft_manager.freq_from_time_domain(&input_time.channel(0), &mut input_freq.channel_mut(0));
+        let mut acc_l_baseline = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let mut acc_r_baseline = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let initial_offset_l = 7.5;
+        let initial_offset_r = -3.25;
+        let mut acc_l_with_initial = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let mut acc_r_with_initial = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        acc_l_with_initial.channel_mut(0).as_mut_slice().fill(initial_offset_l);
+        acc_r_with_initial.channel_mut(0).as_mut_slice().fill(initial_offset_r);
 
-        let mut acc_baseline = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
-        acc_baseline.clear();
         filter.filter_and_accumulate(
             &input_freq.channel(0),
-            &mut acc_baseline.channel_mut(0),
-            &fft_manager,
+            &mut acc_l_baseline.channel_mut(0),
+            &mut acc_r_baseline.channel_mut(0),
         );
-
-        let initial_offset = 7.5;
-        let mut acc_with_initial = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
-        acc_with_initial.channel_mut(0).as_mut_slice().fill(initial_offset);
         filter.filter_and_accumulate(
             &input_freq.channel(0),
-            &mut acc_with_initial.channel_mut(0),
-            &fft_manager,
+            &mut acc_l_with_initial.channel_mut(0),
+            &mut acc_r_with_initial.channel_mut(0),
         );
 
-        for (&base, &with_init) in
-            acc_baseline.channel(0).as_slice().iter().zip(acc_with_initial.channel(0).as_slice())
+        for (&base, &with_init) in acc_l_baseline
+            .channel(0)
+            .as_slice()
+            .iter()
+            .zip(acc_l_with_initial.channel(0).as_slice())
         {
-            expect_that!(with_init, near(base + initial_offset, FFT_EPSILON));
+            expect_that!(with_init, near(base + initial_offset_l, FFT_EPSILON));
+        }
+        for (&base, &with_init) in acc_r_baseline
+            .channel(0)
+            .as_slice()
+            .iter()
+            .zip(acc_r_with_initial.channel(0).as_slice())
+        {
+            expect_that!(with_init, near(base + initial_offset_r, FFT_EPSILON));
         }
     }
 
-    /// Verifies that the filter can handle various non-power-of-two buffer and filter lengths.
+    /// Verifies that the filter handles various non-power-of-two buffer and filter lengths.
     #[gtest]
     fn filter_with_non_pow2_buffer_and_filter_lengths_produces_expected_gain_ramp() {
         let min_non_pow_two = 13;
@@ -444,66 +433,71 @@ mod test {
         let mut buffer_length = min_non_pow_two;
 
         while buffer_length <= max_non_pow_two {
-            let mut filter_length = LENGTH;
-            while filter_length <= 3 * LENGTH {
-                let mut kernel_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, filter_length);
-                let mut output_signal = Vec::new();
-                generate_increasing_signal(kernel_buffer.channel_mut(0).as_mut_slice());
+            let mut filter_length = BASE_FILTER_LENGTH;
+            while filter_length <= 3 * BASE_FILTER_LENGTH {
+                let mut kernel_l = AudioBuffer::new(NUM_MONO_CHANNELS, filter_length);
+                let mut kernel_r = AudioBuffer::new(NUM_MONO_CHANNELS, filter_length);
+                generate_increasing_signal(kernel_l.channel_mut(0).as_mut_slice());
                 for i in 0..filter_length {
-                    kernel_buffer.channel_mut(0).as_mut_slice()[i] =
-                        (kernel_buffer.channel_mut(0).as_mut_slice()[i] + 1.0)
-                            * (filter_length as f32)
-                            / 8.0;
+                    let val =
+                        (kernel_l.channel(0).as_slice()[i] + 1.0) * (filter_length as f32) / 8.0;
+                    kernel_l.channel_mut(0).as_mut_slice()[i] = val;
+                    kernel_r.channel_mut(0).as_mut_slice()[i] = -0.5 * val;
                 }
                 let mut fft_manager = FftManager::new(buffer_length);
                 let filter = PartitionedFftFilter::new(
-                    filter_length,
+                    &kernel_l.channel(0),
+                    &kernel_r.channel(0),
                     buffer_length,
-                    filter_length,
-                    &fft_manager,
+                    &mut fft_manager,
                 );
-                let mut runner = TestFilterRunner::new(filter);
-                runner.set_time_domain_kernel(&kernel_buffer.channel(0), &mut fft_manager);
-
+                let mut runner = TestStereoFilterRunner::new(filter, buffer_length);
                 let mut signal_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_length);
                 generate_dirac_impulse_filter(0, signal_buffer.channel_mut(0).as_mut_slice());
-                let mut output_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_length);
+                let mut output_l = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_length);
+                let mut output_r = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_length);
                 let mut freq_domain_buffer =
                     AudioBuffer::new(NUM_MONO_CHANNELS, next_pow_two(buffer_length) * 2);
-                freq_domain_buffer.clear();
                 fft_manager.freq_from_time_domain(
                     &signal_buffer.channel(0),
                     &mut freq_domain_buffer.channel_mut(0),
                 );
+                let mut output_signal_l = Vec::new();
+                let mut output_signal_r = Vec::new();
 
                 runner.filter_and_get_output(
                     &freq_domain_buffer.channel(0),
                     &mut fft_manager,
-                    &mut output_buffer.channel_mut(0),
+                    &mut output_l.channel_mut(0),
+                    &mut output_r.channel_mut(0),
                 );
-                output_signal.extend_from_slice(output_buffer.channel(0).as_slice());
-
-                while output_signal.len() < kernel_buffer.num_frames() {
+                output_signal_l.extend_from_slice(output_l.channel(0).as_slice());
+                output_signal_r.extend_from_slice(output_r.channel(0).as_slice());
+                while output_signal_l.len() < kernel_l.num_frames() {
                     freq_domain_buffer.clear();
-                    output_buffer.clear();
+                    output_l.clear();
+                    output_r.clear();
                     runner.filter_and_get_output(
                         &freq_domain_buffer.channel(0),
                         &mut fft_manager,
-                        &mut output_buffer.channel_mut(0),
+                        &mut output_l.channel_mut(0),
+                        &mut output_r.channel_mut(0),
                     );
-                    output_signal.extend_from_slice(output_buffer.channel(0).as_slice());
+                    output_signal_l.extend_from_slice(output_l.channel(0).as_slice());
+                    output_signal_r.extend_from_slice(output_r.channel(0).as_slice());
                 }
 
-                for (i, out) in output_signal.iter().enumerate().take(kernel_buffer.num_frames()) {
-                    expect_that!(out, near(kernel_buffer.channel(0).as_slice()[i], 4.0e-5));
+                for i in 0..kernel_l.num_frames() {
+                    expect_that!(output_signal_l[i], near(kernel_l.channel(0).as_slice()[i], 4e-5));
+                    expect_that!(output_signal_r[i], near(kernel_r.channel(0).as_slice()[i], 4e-5));
                 }
-                filter_length += LENGTH;
+                filter_length += BASE_FILTER_LENGTH;
             }
             buffer_length += 2;
         }
     }
 
-    /// Verifies correct filtering output with a specific non-power-of-two buffer size (15).
+    /// Verifies exact filtering output with a non-power-of-two buffer size (15).
     #[gtest]
     fn filter_with_non_pow2_buffer_size_matches_ideal_output() {
         let buffer_size = 15;
@@ -517,25 +511,24 @@ mod test {
             54.0, 55.0, 56.0, 45.0, 43.0, 33.0, 24.0, 40.0, 16.0, 31.0, 11.0, 22.0, 8.0, 12.0, 2.0,
             4.0,
         ];
-
         let mut kernel_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, kernel.len());
         kernel_buffer.channel_mut(0).as_mut_slice().copy_from_slice(&kernel);
-
         let mut signal_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, signal.len());
         signal_buffer.channel_mut(0).as_mut_slice().copy_from_slice(&signal);
-
-        let mut output_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, signal.len());
-        let mut output_signal = Vec::with_capacity(kernel.len() + signal.len() * 3);
-
+        let mut output_l = AudioBuffer::new(NUM_MONO_CHANNELS, signal.len());
+        let mut output_r = AudioBuffer::new(NUM_MONO_CHANNELS, signal.len());
+        let mut output_signal_l = Vec::with_capacity(kernel.len() + signal.len() * 3);
+        let mut output_signal_r = Vec::with_capacity(kernel.len() + signal.len() * 3);
         let mut fft_manager = FftManager::new(buffer_size);
-        let filter =
-            PartitionedFftFilter::new(kernel.len(), buffer_size, kernel.len(), &fft_manager);
-        let mut runner = TestFilterRunner::new(filter);
-        runner.set_time_domain_kernel(&kernel_buffer.channel(0), &mut fft_manager);
-
+        let filter = PartitionedFftFilter::new(
+            &kernel_buffer.channel(0),
+            &kernel_buffer.channel(0),
+            buffer_size,
+            &mut fft_manager,
+        );
+        let mut runner = TestStereoFilterRunner::new(filter, buffer_size);
         let mut freq_domain_buffer = AudioBuffer::new(1, next_pow_two(buffer_size) * 2);
 
-        // Process first block of signal
         fft_manager.freq_from_time_domain(
             &signal_buffer.channel(0),
             &mut freq_domain_buffer.channel_mut(0),
@@ -543,19 +536,21 @@ mod test {
         runner.filter_and_get_output(
             &freq_domain_buffer.channel(0),
             &mut fft_manager,
-            &mut output_buffer.channel_mut(0),
+            &mut output_l.channel_mut(0),
+            &mut output_r.channel_mut(0),
         );
-        output_signal.extend_from_slice(output_buffer.channel(0).as_slice());
+        output_signal_l.extend_from_slice(output_l.channel(0).as_slice());
+        output_signal_r.extend_from_slice(output_r.channel(0).as_slice());
 
-        // Process second block (same signal again, to test continuity)
         runner.filter_and_get_output(
             &freq_domain_buffer.channel(0),
             &mut fft_manager,
-            &mut output_buffer.channel_mut(0),
+            &mut output_l.channel_mut(0),
+            &mut output_r.channel_mut(0),
         );
-        output_signal.extend_from_slice(output_buffer.channel(0).as_slice());
+        output_signal_l.extend_from_slice(output_l.channel(0).as_slice());
+        output_signal_r.extend_from_slice(output_r.channel(0).as_slice());
 
-        // Process third block of silence to flush the filter tail
         signal_buffer.clear();
         fft_manager.freq_from_time_domain(
             &signal_buffer.channel(0),
@@ -564,12 +559,15 @@ mod test {
         runner.filter_and_get_output(
             &freq_domain_buffer.channel(0),
             &mut fft_manager,
-            &mut output_buffer.channel_mut(0),
+            &mut output_l.channel_mut(0),
+            &mut output_r.channel_mut(0),
         );
-        output_signal.extend_from_slice(output_buffer.channel(0).as_slice());
+        output_signal_l.extend_from_slice(output_l.channel(0).as_slice());
+        output_signal_r.extend_from_slice(output_r.channel(0).as_slice());
 
         for (sample, &expected) in ideal_output.iter().enumerate() {
-            expect_that!(output_signal[sample], near(expected, FFT_EPSILON));
+            expect_that!(output_signal_l[sample], near(expected, FFT_EPSILON));
+            expect_that!(output_signal_r[sample], near(expected, FFT_EPSILON));
         }
     }
 
@@ -578,24 +576,29 @@ mod test {
     fn filter_with_different_partition_sizes_produces_identical_output() {
         let fft_sizes = [32, 64, 128];
         let max_fft_size = fft_sizes[fft_sizes.len() - 1];
-        let mut kernel_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, max_fft_size);
+        let mut kernel_l = AudioBuffer::new(NUM_MONO_CHANNELS, max_fft_size);
+        let mut kernel_r = AudioBuffer::new(NUM_MONO_CHANNELS, max_fft_size);
         let mut signal_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, max_fft_size);
         for i in 0..max_fft_size {
-            kernel_buffer.channel_mut(0).as_mut_slice()[i] = ((i as i32) % 13 - 7) as f32;
+            kernel_l.channel_mut(0).as_mut_slice()[i] = ((i as i32) % 13 - 7) as f32;
+            kernel_r.channel_mut(0).as_mut_slice()[i] = ((i as i32) % 11 - 5) as f32;
             signal_buffer.channel_mut(0).as_mut_slice()[i] = ((i as i32) % 17 - 9) as f32;
         }
-
-        let mut output_signal = vec![Vec::new(); fft_sizes.len()];
+        let mut output_signal_l = vec![Vec::new(); fft_sizes.len()];
+        let mut output_signal_r = vec![Vec::new(); fft_sizes.len()];
 
         for (fft_idx, &current_fft_size) in fft_sizes.iter().enumerate() {
             let chunk_size = current_fft_size / 2;
             let mut fft_manager = FftManager::new(chunk_size);
-            let filter =
-                PartitionedFftFilter::new(max_fft_size, chunk_size, max_fft_size, &fft_manager);
-            let mut runner = TestFilterRunner::new(filter);
-            runner.set_time_domain_kernel(&kernel_buffer.channel(0), &mut fft_manager);
-
-            let mut output_chunk = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size);
+            let filter = PartitionedFftFilter::new(
+                &kernel_l.channel(0),
+                &kernel_r.channel(0),
+                chunk_size,
+                &mut fft_manager,
+            );
+            let mut runner = TestStereoFilterRunner::new(filter, chunk_size);
+            let mut output_chunk_l = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size);
+            let mut output_chunk_r = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size);
             let mut freq_domain_buffer = AudioBuffer::new(1, current_fft_size);
 
             for chunk in 0..(max_fft_size / chunk_size) {
@@ -611,20 +614,25 @@ mod test {
                 runner.filter_and_get_output(
                     &freq_domain_buffer.channel(0),
                     &mut fft_manager,
-                    &mut output_chunk.channel_mut(0),
+                    &mut output_chunk_l.channel_mut(0),
+                    &mut output_chunk_r.channel_mut(0),
                 );
-                output_signal[fft_idx].extend_from_slice(output_chunk.channel(0).as_slice());
+                output_signal_l[fft_idx].extend_from_slice(output_chunk_l.channel(0).as_slice());
+                output_signal_r[fft_idx].extend_from_slice(output_chunk_r.channel(0).as_slice());
             }
         }
 
         for i in 1..fft_sizes.len() {
-            for (&s0, &si) in output_signal[0].iter().zip(&output_signal[i]) {
+            for (&s0, &si) in output_signal_l[0].iter().zip(&output_signal_l[i]) {
+                expect_that!(s0, near(si, FFT_EPSILON));
+            }
+            for (&s0, &si) in output_signal_r[0].iter().zip(&output_signal_r[i]) {
                 expect_that!(s0, near(si, FFT_EPSILON));
             }
         }
     }
 
-    /// Verifies correct filtering output with standard power-of-two sizes.
+    /// Verifies exact filtering output with standard power-of-two sizes.
     #[gtest]
     fn filter_with_standard_pow2_size_matches_ideal_output() {
         let buffer_size = 32;
@@ -643,25 +651,24 @@ mod test {
             84.0, 89.0, 68.0, 66.0, 74.0, 54.0, 54.0, 59.0, 53.0, 42.0, 42.0, 26.0, 32.0, 28.0,
             18.0, 15.0, 19.0, 9.0, 12.0, 5.0, 4.0, 4.0, 1.0,
         ];
-
         let mut kernel_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, kernel.len());
         kernel_buffer.channel_mut(0).as_mut_slice().copy_from_slice(&kernel);
-
         let mut signal_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, signal.len());
         signal_buffer.channel_mut(0).as_mut_slice().copy_from_slice(&signal);
-
-        let mut output_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, kernel.len());
-        let mut output_signal = Vec::with_capacity(kernel.len() + signal.len());
-
+        let mut output_l = AudioBuffer::new(NUM_MONO_CHANNELS, kernel.len());
+        let mut output_r = AudioBuffer::new(NUM_MONO_CHANNELS, kernel.len());
+        let mut output_signal_l = Vec::with_capacity(kernel.len() + signal.len());
+        let mut output_signal_r = Vec::with_capacity(kernel.len() + signal.len());
         let mut fft_manager = FftManager::new(buffer_size);
-        let filter =
-            PartitionedFftFilter::new(kernel.len(), buffer_size, kernel.len(), &fft_manager);
-        let mut runner = TestFilterRunner::new(filter);
-        runner.set_time_domain_kernel(&kernel_buffer.channel(0), &mut fft_manager);
-
+        let filter = PartitionedFftFilter::new(
+            &kernel_buffer.channel(0),
+            &kernel_buffer.channel(0),
+            buffer_size,
+            &mut fft_manager,
+        );
+        let mut runner = TestStereoFilterRunner::new(filter, buffer_size);
         let mut freq_domain_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_size * 2);
 
-        // Process first block of signal
         fft_manager.freq_from_time_domain(
             &signal_buffer.channel(0),
             &mut freq_domain_buffer.channel_mut(0),
@@ -669,11 +676,12 @@ mod test {
         runner.filter_and_get_output(
             &freq_domain_buffer.channel(0),
             &mut fft_manager,
-            &mut output_buffer.channel_mut(0),
+            &mut output_l.channel_mut(0),
+            &mut output_r.channel_mut(0),
         );
-        output_signal.extend_from_slice(output_buffer.channel(0).as_slice());
+        output_signal_l.extend_from_slice(output_l.channel(0).as_slice());
+        output_signal_r.extend_from_slice(output_r.channel(0).as_slice());
 
-        // Flush tail with silence
         signal_buffer.clear();
         fft_manager.freq_from_time_domain(
             &signal_buffer.channel(0),
@@ -682,37 +690,39 @@ mod test {
         runner.filter_and_get_output(
             &freq_domain_buffer.channel(0),
             &mut fft_manager,
-            &mut output_buffer.channel_mut(0),
+            &mut output_l.channel_mut(0),
+            &mut output_r.channel_mut(0),
         );
-        output_signal.extend_from_slice(output_buffer.channel(0).as_slice());
+        output_signal_l.extend_from_slice(output_l.channel(0).as_slice());
+        output_signal_r.extend_from_slice(output_r.channel(0).as_slice());
 
         for (sample, &expected) in ideal.iter().enumerate() {
-            expect_that!(output_signal[sample], near(expected, FFT_EPSILON));
+            expect_that!(output_signal_l[sample], near(expected, FFT_EPSILON));
+            expect_that!(output_signal_r[sample], near(expected, FFT_EPSILON));
         }
     }
 
-    /// Verifies that zero input to the filter yields zero output.
+    /// Verifies that zero input to the filter yields zero output on both ears.
     #[gtest]
     fn filter_with_zero_input_produces_zero_output() {
         let chunk_size = 16;
         let kernel =
             vec![1.0, 3.0, 0.0, 2.0, 5.0, 1.0, 3.0, 2.0, 0.0, 4.0, 1.0, 3.0, 0.0, 2.0, 1.0, 2.0];
-
         let mut kernel_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, kernel.len());
         kernel_buffer.channel_mut(0).as_mut_slice().copy_from_slice(&kernel);
-        let mut output_signal = Vec::with_capacity(kernel.len() * 2);
+        let mut output_signal_l = Vec::with_capacity(kernel.len() * 2);
+        let mut output_signal_r = Vec::with_capacity(kernel.len() * 2);
         let mut fft_manager = FftManager::new(chunk_size);
         let filter = PartitionedFftFilter::new(
-            kernel_buffer.channel(0).size(),
+            &kernel_buffer.channel(0),
+            &kernel_buffer.channel(0),
             chunk_size,
-            kernel_buffer.channel(0).size(),
-            &fft_manager,
+            &mut fft_manager,
         );
-        let mut runner = TestFilterRunner::new(filter);
-        runner.set_time_domain_kernel(&kernel_buffer.channel(0), &mut fft_manager);
-        let mut output_chunk = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size);
-        let mut zero_signal = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size);
-        zero_signal.clear();
+        let mut runner = TestStereoFilterRunner::new(filter, chunk_size);
+        let mut output_chunk_l = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size);
+        let mut output_chunk_r = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size);
+        let zero_signal = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size);
         let mut freq_domain_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_size * 2);
 
         for _ in 0..(2 * kernel.len() / chunk_size) {
@@ -723,34 +733,48 @@ mod test {
             runner.filter_and_get_output(
                 &freq_domain_buffer.channel(0),
                 &mut fft_manager,
-                &mut output_chunk.channel_mut(0),
+                &mut output_chunk_l.channel_mut(0),
+                &mut output_chunk_r.channel_mut(0),
             );
-            output_signal.extend_from_slice(output_chunk.channel(0).as_slice());
+            output_signal_l.extend_from_slice(output_chunk_l.channel(0).as_slice());
+            output_signal_r.extend_from_slice(output_chunk_r.channel(0).as_slice());
         }
 
-        for &sample in &output_signal {
+        for &sample in &output_signal_l {
+            expect_that!(sample, eq(0.0));
+        }
+        for &sample in &output_signal_r {
             expect_that!(sample, eq(0.0));
         }
     }
 
-    /// Tests filtering with a Dirac impulse kernel.
+    /// Verifies that distinct delayed Dirac impulse kernels delay Left and Right outputs
+    /// independently.
     #[gtest]
-    fn filter_with_delayed_dirac_impulse_delays_signal() {
+    fn filter_with_delayed_dirac_impulses_delays_left_and_right_independently() {
         let filter_size = 32;
         let num_blocks = 4;
         let signal_size = filter_size * num_blocks;
+        let delay_l = 16;
+        let delay_r = 8;
         let mut test_signal = AudioBuffer::new(NUM_MONO_CHANNELS, signal_size);
         generate_saw_tooth_signal(5, test_signal.channel_mut(0).as_mut_slice());
+        let mut kernel_l = AudioBuffer::new(NUM_MONO_CHANNELS, filter_size);
+        let mut kernel_r = AudioBuffer::new(NUM_MONO_CHANNELS, filter_size);
+        generate_dirac_impulse_filter(delay_l, kernel_l.channel_mut(0).as_mut_slice());
+        generate_dirac_impulse_filter(delay_r, kernel_r.channel_mut(0).as_mut_slice());
         let mut fft_manager = FftManager::new(filter_size);
-        let fft_filter =
-            PartitionedFftFilter::new(filter_size, filter_size, filter_size, &fft_manager);
-        let mut runner = TestFilterRunner::new(fft_filter);
-        let mut kernel = AudioBuffer::new(NUM_MONO_CHANNELS, filter_size);
-        let delay = filter_size / 2;
-        generate_dirac_impulse_filter(delay, kernel.channel_mut(0).as_mut_slice());
-        runner.set_time_domain_kernel(&kernel.channel(0), &mut fft_manager);
-        let mut filtered_signal = Vec::with_capacity(signal_size);
-        let mut filtered_block = AudioBuffer::new(NUM_MONO_CHANNELS, filter_size);
+        let fft_filter = PartitionedFftFilter::new(
+            &kernel_l.channel(0),
+            &kernel_r.channel(0),
+            filter_size,
+            &mut fft_manager,
+        );
+        let mut runner = TestStereoFilterRunner::new(fft_filter, filter_size);
+        let mut filtered_signal_l = Vec::with_capacity(signal_size);
+        let mut filtered_signal_r = Vec::with_capacity(signal_size);
+        let mut filtered_block_l = AudioBuffer::new(NUM_MONO_CHANNELS, filter_size);
+        let mut filtered_block_r = AudioBuffer::new(NUM_MONO_CHANNELS, filter_size);
         let mut freq_domain_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, filter_size * 2);
 
         for b in 0..num_blocks {
@@ -766,158 +790,90 @@ mod test {
             runner.filter_and_get_output(
                 &freq_domain_buffer.channel(0),
                 &mut fft_manager,
-                &mut filtered_block.channel_mut(0),
+                &mut filtered_block_l.channel_mut(0),
+                &mut filtered_block_r.channel_mut(0),
             );
-            filtered_signal.extend_from_slice(filtered_block.channel(0).as_slice());
+            filtered_signal_l.extend_from_slice(filtered_block_l.channel(0).as_slice());
+            filtered_signal_r.extend_from_slice(filtered_block_r.channel(0).as_slice());
         }
 
-        for &val in filtered_signal.iter().take(delay) {
+        for &val in filtered_signal_l.iter().take(delay_l) {
             expect_that!(val, near(0.0, 1e-5));
         }
         for (&f_val, &t_val) in
-            filtered_signal[delay..].iter().zip(test_signal.channel(0).as_slice())
+            filtered_signal_l[delay_l..].iter().zip(test_signal.channel(0).as_slice())
+        {
+            expect_that!(f_val, near(t_val, 1e-5));
+        }
+        for &val in filtered_signal_r.iter().take(delay_r) {
+            expect_that!(val, near(0.0, 1e-5));
+        }
+        for (&f_val, &t_val) in
+            filtered_signal_r[delay_r..].iter().zip(test_signal.channel(0).as_slice())
         {
             expect_that!(f_val, near(t_val, 1e-5));
         }
     }
 
-    fn set_freq_domain_buffer(filter: &mut PartitionedFftFilter) {
-        for i in 0..filter.num_partitions {
-            let mut chan = filter.freq_domain_buffer.channel_mut(i);
-            chan.clear();
-            chan.as_mut_slice()[0] = (i + 1) as f32;
-        }
-    }
-
-    /// Verifies that resetting the frequency domain buffers (during resizing) correctly
-    /// copies over previous active state and pads new space with zero.
+    /// Verifies that distinct Left and Right kernels convolve independently across multiple
+    /// partitions while sharing one frequency-domain input delay line.
     #[gtest]
-    fn reset_freq_domain_buffers_preserves_and_rotates_active_partitions() {
-        let buffer_size = 32;
-        let initial_size_factor = 8;
-        let bigger_size_factor = 10;
-        let smaller_size_factor = 5;
-        let initial_num_partitions = 2 * initial_size_factor;
-        let bigger_num_partitions = 2 * bigger_size_factor;
-        let smaller_num_partitions = 2 * smaller_size_factor;
-        let fft_manager = FftManager::new(buffer_size);
-        let mut filter = PartitionedFftFilter::new(
-            initial_size_factor * buffer_size * 2,
-            buffer_size,
-            bigger_size_factor * buffer_size * 2,
-            &fft_manager,
-        );
-
-        set_freq_domain_buffer(&mut filter);
-        let initial_freq_buf = filter.freq_domain_buffer.clone();
-        for i in 0..initial_num_partitions {
-            expect_that!(initial_freq_buf.channel(i).as_slice()[0], eq((i + 1) as f32));
-        }
-
-        filter.curr_front_buffer = filter.num_partitions / 2;
-        filter.reset_freq_domain_buffers(bigger_size_factor * fft_manager.get_fft_size());
-
-        expect_that!(filter.curr_front_buffer, eq(0));
-        let bigger_freq_buf = filter.freq_domain_buffer.clone();
-        for i in 0..initial_num_partitions {
-            let expected_val = initial_freq_buf
-                .channel((initial_size_factor + i) % initial_num_partitions)
-                .as_slice()[0];
-            expect_that!(bigger_freq_buf.channel(i).as_slice()[0], eq(expected_val));
-        }
-        for i in initial_num_partitions..bigger_num_partitions {
-            expect_that!(bigger_freq_buf.channel(i).as_slice()[0], eq(0.0));
-        }
-
-        set_freq_domain_buffer(&mut filter);
-        let bigger_freq_buf_ref = filter.freq_domain_buffer.clone();
-
-        filter.curr_front_buffer = filter.num_partitions / 2;
-        filter.reset_freq_domain_buffers(smaller_size_factor * fft_manager.get_fft_size());
-
-        expect_that!(filter.curr_front_buffer, eq(0));
-        let smaller_freq_buf = filter.freq_domain_buffer.clone();
-        for i in 0..smaller_num_partitions {
-            let expected_val = bigger_freq_buf_ref
-                .channel((bigger_size_factor + i) % bigger_num_partitions)
-                .as_slice()[0];
-            expect_that!(smaller_freq_buf.channel(i).as_slice()[0], eq(expected_val));
-        }
-    }
-
-    /// Verifies that resetting the time-domain kernel with a different size (longer or shorter)
-    /// works correctly and doesn't cause artifacts.
-    #[gtest]
-    fn set_time_domain_kernel_with_resized_kernels_updates_filter_length() {
-        let buffer_size = LENGTH;
-        let mut small_kernel_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_size);
-        let mut big_kernel_buffer = AudioBuffer::new(NUM_MONO_CHANNELS, 2 * buffer_size);
-        let mut total_output_signal = Vec::new();
-        generate_increasing_signal(small_kernel_buffer.channel_mut(0).as_mut_slice());
-        generate_increasing_signal(big_kernel_buffer.channel_mut(0).as_mut_slice());
-        for i in 0..buffer_size {
-            small_kernel_buffer.channel_mut(0).as_mut_slice()[i] =
-                (small_kernel_buffer.channel_mut(0).as_mut_slice()[i] + 1.0) * (buffer_size as f32)
-                    / 8.0;
-        }
-        for i in 0..2 * buffer_size {
-            big_kernel_buffer.channel_mut(0).as_mut_slice()[i] =
-                (big_kernel_buffer.channel_mut(0).as_mut_slice()[i] + 1.0)
-                    * (buffer_size as f32)
-                    * 2.0
-                    / 8.0;
-        }
+    fn filter_and_accumulate_convolves_distinct_left_and_right_kernels_across_partitions() {
+        let buffer_size = 16;
+        let filter_size = 32;
         let mut fft_manager = FftManager::new(buffer_size);
-        let filter =
-            PartitionedFftFilter::new(buffer_size, buffer_size, 2 * buffer_size, &fft_manager);
-        let mut runner = TestFilterRunner::new(filter);
-
-        runner.set_time_domain_kernel(&small_kernel_buffer.channel(0), &mut fft_manager);
-        process_filter_with_impulse_signal(
-            &mut runner,
+        let fft_size = fft_manager.get_fft_size();
+        let mut kernel_l = AudioBuffer::new(NUM_MONO_CHANNELS, filter_size);
+        let mut kernel_r = AudioBuffer::new(NUM_MONO_CHANNELS, filter_size);
+        kernel_l.channel_mut(0).as_mut_slice()[0] = 2.0;
+        kernel_l.channel_mut(0).as_mut_slice()[buffer_size] = 0.5;
+        kernel_r.channel_mut(0).as_mut_slice()[0] = -1.5;
+        kernel_r.channel_mut(0).as_mut_slice()[buffer_size] = 3.0;
+        let mut stereo_filter = PartitionedFftFilter::new(
+            &kernel_l.channel(0),
+            &kernel_r.channel(0),
+            buffer_size,
             &mut fft_manager,
-            2,
-            &mut total_output_signal,
         );
+        let mut input_time = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_size);
+        input_time.channel_mut(0).as_mut_slice()[0] = 4.0;
+        let mut input_freq = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        fft_manager.freq_from_time_domain(&input_time.channel(0), &mut input_freq.channel_mut(0));
+        let silence_time = AudioBuffer::new(NUM_MONO_CHANNELS, buffer_size);
+        let mut silence_freq = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        fft_manager
+            .freq_from_time_domain(&silence_time.channel(0), &mut silence_freq.channel_mut(0));
+        let mut acc_l_block1 = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let mut acc_r_block1 = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let mut out_l_block1 = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let mut out_r_block1 = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let mut acc_l_block2 = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let mut acc_r_block2 = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let mut out_l_block2 = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
+        let mut out_r_block2 = AudioBuffer::new(NUM_MONO_CHANNELS, fft_size);
 
-        runner.set_time_domain_kernel(&big_kernel_buffer.channel(0), &mut fft_manager);
-        process_filter_with_impulse_signal(
-            &mut runner,
-            &mut fft_manager,
-            3,
-            &mut total_output_signal,
+        stereo_filter.filter_and_accumulate(
+            &input_freq.channel(0),
+            &mut acc_l_block1.channel_mut(0),
+            &mut acc_r_block1.channel_mut(0),
         );
-
-        runner.set_time_domain_kernel(&small_kernel_buffer.channel(0), &mut fft_manager);
-        process_filter_with_impulse_signal(
-            &mut runner,
-            &mut fft_manager,
-            2,
-            &mut total_output_signal,
+        fft_manager
+            .time_from_freq_domain(&acc_l_block1.channel(0), &mut out_l_block1.channel_mut(0));
+        fft_manager
+            .time_from_freq_domain(&acc_r_block1.channel(0), &mut out_r_block1.channel_mut(0));
+        stereo_filter.filter_and_accumulate(
+            &silence_freq.channel(0),
+            &mut acc_l_block2.channel_mut(0),
+            &mut acc_r_block2.channel_mut(0),
         );
+        fft_manager
+            .time_from_freq_domain(&acc_l_block2.channel(0), &mut out_l_block2.channel_mut(0));
+        fft_manager
+            .time_from_freq_domain(&acc_r_block2.channel(0), &mut out_r_block2.channel_mut(0));
 
-        for i in 0..buffer_size {
-            expect_that!(total_output_signal[i], near((i as f32) / 4.0, FFT_EPSILON));
-            expect_that!(total_output_signal[i + buffer_size], near(0.0, FFT_EPSILON));
-            expect_that!(total_output_signal[i + 2 * buffer_size], near(0.0, FFT_EPSILON));
-
-            expect_that!(
-                total_output_signal[i + 3 * buffer_size],
-                near((i as f32) / 4.0, FFT_EPSILON)
-            );
-            expect_that!(
-                total_output_signal[i + 4 * buffer_size],
-                near(((i + buffer_size) as f32) / 4.0, FFT_EPSILON)
-            );
-            expect_that!(total_output_signal[i + 5 * buffer_size], near(0.0, FFT_EPSILON));
-            expect_that!(total_output_signal[i + 6 * buffer_size], near(0.0, FFT_EPSILON));
-
-            expect_that!(
-                total_output_signal[i + 7 * buffer_size],
-                near((i as f32) / 4.0, FFT_EPSILON)
-            );
-            expect_that!(total_output_signal[i + 8 * buffer_size], near(0.0, FFT_EPSILON));
-            expect_that!(total_output_signal[i + 9 * buffer_size], near(0.0, FFT_EPSILON));
-        }
+        expect_that!(out_l_block1.channel(0).as_slice()[0], near(8.0, FFT_EPSILON));
+        expect_that!(out_r_block1.channel(0).as_slice()[0], near(-6.0, FFT_EPSILON));
+        expect_that!(out_l_block2.channel(0).as_slice()[0], near(2.0, FFT_EPSILON));
+        expect_that!(out_r_block2.channel(0).as_slice()[0], near(12.0, FFT_EPSILON));
     }
 }

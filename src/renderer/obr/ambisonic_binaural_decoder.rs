@@ -41,8 +41,7 @@ pub use sh_hrir_creator::create_sh_hrirs_from_assets;
 /// with only two inverse FFTs (one per binaural channel).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AmbisonicBinauralDecoder {
-    sh_hrir_filters_l: Vec<PartitionedFftFilter>,
-    sh_hrir_filters_r: Vec<PartitionedFftFilter>,
+    sh_hrir_filters: Vec<PartitionedFftFilter>,
     freq_input: AudioBuffer,
     freq_accumulator_l: AudioBuffer,
     freq_accumulator_r: AudioBuffer,
@@ -56,6 +55,14 @@ pub struct AmbisonicBinauralDecoder {
 
 impl AmbisonicBinauralDecoder {
     /// Constructs a new `AmbisonicBinauralDecoder` instance.
+    ///
+    /// # Parameters
+    /// * `sh_hrirs_l` - Time-domain spherical harmonic HRIR kernels for the left ear, with one
+    ///   channel per Ambisonic component.
+    /// * `sh_hrirs_r` - Time-domain spherical harmonic HRIR kernels for the right ear, with the
+    ///   same channel and frame dimensions as `sh_hrirs_l`.
+    /// * `frames_per_buffer` - Number of time-domain frames processed per audio block.
+    /// * `fft_manager` - Shared FFT manager configured for `frames_per_buffer`.
     pub fn new(
         sh_hrirs_l: &AudioBuffer,
         sh_hrirs_r: &AudioBuffer,
@@ -69,33 +76,22 @@ impl AmbisonicBinauralDecoder {
         assert_eq!(sh_hrirs_r.num_channels(), num_channels);
         assert_eq!(sh_hrirs_r.num_frames(), filter_size);
 
-        let mut sh_hrir_filters_l = Vec::with_capacity(num_channels);
+        // Each Ambisonic channel uses a single stereo PartitionedFftFilter so the left and right
+        // ears share one frequency-domain input delay line and convolve both ears in a single pass.
+        let mut sh_hrir_filters = Vec::with_capacity(num_channels);
         for i in 0..num_channels {
-            let mut filter = PartitionedFftFilter::new_constant_size(
-                filter_size,
+            sh_hrir_filters.push(PartitionedFftFilter::new(
+                &sh_hrirs_l.channel(i),
+                &sh_hrirs_r.channel(i),
                 frames_per_buffer,
                 fft_manager,
-            );
-            filter.set_time_domain_kernel(&sh_hrirs_l.channel(i), fft_manager);
-            sh_hrir_filters_l.push(filter);
-        }
-
-        let mut sh_hrir_filters_r = Vec::with_capacity(num_channels);
-        for i in 0..num_channels {
-            let mut filter = PartitionedFftFilter::new_constant_size(
-                filter_size,
-                frames_per_buffer,
-                fft_manager,
-            );
-            filter.set_time_domain_kernel(&sh_hrirs_r.channel(i), fft_manager);
-            sh_hrir_filters_r.push(filter);
+            ));
         }
 
         let fft_size = fft_manager.get_fft_size();
         let chunk_size = fft_size / 2;
         Self {
-            sh_hrir_filters_l,
-            sh_hrir_filters_r,
+            sh_hrir_filters,
             freq_input: AudioBuffer::new(NUM_MONO_CHANNELS, fft_size),
             freq_accumulator_l: AudioBuffer::new(NUM_MONO_CHANNELS, fft_size),
             freq_accumulator_r: AudioBuffer::new(NUM_MONO_CHANNELS, fft_size),
@@ -109,44 +105,35 @@ impl AmbisonicBinauralDecoder {
     }
 
     /// Processes planar Ambisonic sound field `input` and renders the binauralised stereo `output`.
+    ///
+    /// # Parameters
+    /// * `input` - Planar Ambisonic input buffer with `frames_per_buffer` frames per channel.
+    /// * `output` - 2-channel stereo output buffer with `frames_per_buffer` frames per channel.
+    /// * `fft_manager` - Shared FFT manager used for forward and inverse transforms.
     pub fn process_audio_buffer(
         &mut self,
         input: &AudioBuffer,
         output: &mut AudioBuffer,
         fft_manager: &mut FftManager,
     ) {
-        assert_eq!(input.num_channels(), self.sh_hrir_filters_l.len());
-        assert_eq!(input.num_channels(), self.sh_hrir_filters_r.len());
+        assert_eq!(input.num_channels(), self.sh_hrir_filters.len());
         assert_eq!(input.num_frames(), output.num_frames());
         assert_eq!(output.num_channels(), NUM_BINAURAL_CHANNELS);
-        output.clear();
         self.freq_accumulator_l.clear();
         self.freq_accumulator_r.clear();
+        let mut acc_l = self.freq_accumulator_l.channel_mut(0);
+        let mut acc_r = self.freq_accumulator_r.channel_mut(0);
         // 1. Transform each input channel to frequency domain and accumulate
         // convolution products across all channels into the left & right frequency accumulators.
-        for channel in 0..input.num_channels() {
+        for (channel, filter) in self.sh_hrir_filters.iter_mut().enumerate() {
             let src = input.channel(channel);
-            // Compute Forward FFT once for this Ambisonic channel
             let mut freq_dst = self.freq_input.channel_mut(0);
             fft_manager.freq_from_time_domain(&src, &mut freq_dst);
             let freq_src = self.freq_input.channel(0);
-            // Accumulate frequency-domain convolution for Left ear
-            let mut acc_l = self.freq_accumulator_l.channel_mut(0);
-            self.sh_hrir_filters_l[channel].filter_and_accumulate(
-                &freq_src,
-                &mut acc_l,
-                fft_manager,
-            );
-            // Accumulate frequency-domain convolution for Right ear
-            let mut acc_r = self.freq_accumulator_r.channel_mut(0);
-            self.sh_hrir_filters_r[channel].filter_and_accumulate(
-                &freq_src,
-                &mut acc_r,
-                fft_manager,
-            );
+            filter.filter_and_accumulate(&freq_src, &mut acc_l, &mut acc_r);
         }
 
-        // 2. Perform exactly 2 Inverse FFTs: one for Left, one for Right.
+        // 2. Perform 2 Inverse FFTs: one for Left, one for Right.
         self.buffer_selector = (self.buffer_selector + 1) % NUM_STEREO_CHANNELS;
         let acc_l = self.freq_accumulator_l.channel(0);
         let mut time_l = self.filtered_time_domain_buffers_l.channel_mut(self.buffer_selector);
@@ -155,7 +142,7 @@ impl AmbisonicBinauralDecoder {
         let mut time_r = self.filtered_time_domain_buffers_r.channel_mut(self.buffer_selector);
         fft_manager.time_from_freq_domain(&acc_r, &mut time_r);
 
-        // 3. Overlap-add into Left and Right output channels.
+        // 3. Overlap-add into Left and Right output channels (overwrites output completely).
         let curr_buffer = self.buffer_selector;
         let prev_buffer = (self.buffer_selector + 1) % NUM_STEREO_CHANNELS;
         Self::overlap_add(
