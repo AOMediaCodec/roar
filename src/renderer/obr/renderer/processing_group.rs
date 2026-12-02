@@ -101,11 +101,11 @@ impl ProcessingGroup {
     ///
     /// # Parameters
     /// * `fft_manager` - Context for FFT and IFFT transforms.
-    /// * `resampler` - State resampler for loading filters at custom sample rates.
+    /// * `resampler` - Lazily initialized resampler cache for loading filters at non-48 kHz rates.
     pub fn initialize(
         &mut self,
         fft_manager: &mut FftManager,
-        resampler: &mut Resampler,
+        resampler: &mut Option<Resampler>,
     ) -> Result<(), OarError> {
         let order = self.key.ambisonic_order;
         if !(MIN_SUPPORTED_AMBISONIC_ORDER..=MAX_SUPPORTED_AMBISONIC_ORDER).contains(&order) {
@@ -557,7 +557,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
 
         expect_true!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
     }
@@ -571,7 +571,7 @@ mod test {
         let indices = vec![0, 1];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
 
         expect_true!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
     }
@@ -585,7 +585,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
 
         expect_true!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
     }
@@ -594,7 +594,7 @@ mod test {
     fn test_initialize_different_orders() {
         let orders = vec![1, 2, 3, 4];
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
 
         for order in orders {
             let key = ProcessingGroupKey {
@@ -618,7 +618,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let audio_elements = vec![ambisonics_element(
@@ -656,7 +656,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let audio_elements = vec![layout_element(
@@ -696,7 +696,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
         let mut audio_elements = vec![mono_object_element(
             BinauralFilterProfile::Direct,
@@ -734,7 +734,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let audio_elements = vec![ambisonics_element(
@@ -773,7 +773,7 @@ mod test {
         let indices = vec![0, 1];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let mut audio_elements = vec![
@@ -823,7 +823,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let audio_elements = vec![ambisonics_element(
@@ -844,7 +844,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let mut audio_elements = vec![mono_object_element(
@@ -868,7 +868,7 @@ mod test {
             BinauralFilterProfile::Reverberant,
         ];
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
 
         for profile in profiles {
             let key = ProcessingGroupKey { ambisonic_order: 1, filter_profile: profile };
@@ -913,7 +913,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let audio_elements = vec![ambisonics_element(
@@ -982,7 +982,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let audio_elements = vec![ambisonics_element(
@@ -1025,7 +1025,7 @@ mod test {
         let mut head_only_group =
             ProcessingGroup::new(key, vec![0], get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(mixed_group.initialize(&mut fft_manager, &mut resampler).is_ok());
         assert!(world_only_group.initialize(&mut fft_manager, &mut resampler).is_ok());
         assert!(head_only_group.initialize(&mut fft_manager, &mut resampler).is_ok());
@@ -1116,7 +1116,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let audio_elements = vec![ambisonics_element(
@@ -1154,7 +1154,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let audio_elements = vec![ambisonics_element(
@@ -1192,7 +1192,7 @@ mod test {
         let indices = vec![0];
         let mut group = ProcessingGroup::new(key, indices, get_buffer_size(), get_sample_rate());
         let mut fft_manager = FftManager::new(BUFFER_SIZE);
-        let mut resampler = Resampler::default();
+        let mut resampler = None;
         assert!(group.initialize(&mut fft_manager, &mut resampler).is_ok());
 
         let audio_elements = vec![ambisonics_element(

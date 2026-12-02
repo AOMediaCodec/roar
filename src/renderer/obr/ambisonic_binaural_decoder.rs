@@ -221,15 +221,13 @@ mod test {
 
     #[gtest]
     fn test_decoder_creation_and_processing() {
-        let mut resampler = Resampler::new();
+        let mut resampler = None;
         // Use 1OA (Order 1, which has (1+1)^2 = 4 channels)
         let order = 1;
         let output_channel_count = 2;
         let num_input_channels = (order + 1) * (order + 1);
         let sample_rate = 48000;
         let frames_per_buffer = 256;
-
-        resampler.set_rate_and_num_channels(sample_rate, sample_rate, num_input_channels);
 
         let sh_hrirs_l = create_sh_hrirs_from_assets(
             "1OADirectL",
@@ -287,13 +285,11 @@ mod test {
 
     #[gtest]
     fn test_superposition_linearity() {
-        let mut resampler = Resampler::new();
+        let mut resampler = None;
         let order = 1;
         let num_input_channels = (order + 1) * (order + 1);
         let sample_rate = 48000;
         let frames_per_buffer = 256;
-
-        resampler.set_rate_and_num_channels(sample_rate, sample_rate, num_input_channels);
 
         let sh_hrirs_l = create_sh_hrirs_from_assets(
             "1OADirectL",
@@ -362,13 +358,11 @@ mod test {
 
     #[gtest]
     fn test_multi_block_continuous_processing() {
-        let mut resampler = Resampler::new();
+        let mut resampler = None;
         let order = 1;
         let num_input_channels = (order + 1) * (order + 1);
         let sample_rate = 48000;
         let frames_per_buffer = 128;
-
-        resampler.set_rate_and_num_channels(sample_rate, sample_rate, num_input_channels);
 
         let sh_hrirs_l = create_sh_hrirs_from_assets(
             "1OADirectL",

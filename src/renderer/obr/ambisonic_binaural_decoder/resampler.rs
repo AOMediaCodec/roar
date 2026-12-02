@@ -17,57 +17,94 @@
 
 use super::dsp_utils::generate_hann_window;
 use crate::common::audio_buffer::AudioBuffer;
-use crate::renderer::obr::common::constants::{
-    EPSILON_FLOAT, MAX_SUPPORTED_AMBISONIC_ORDER, MAX_SUPPORTED_NUM_FRAMES, NUM_MONO_CHANNELS,
-};
+use crate::renderer::obr::common::constants::{EPSILON_FLOAT, MAX_SUPPORTED_NUM_FRAMES};
 use crate::renderer::obr::common::misc_math::find_gcd;
 
 const TRANSITION_BANDWIDTH_RATIO: usize = 13;
-const MAX_NUM_CHANNELS: usize =
-    ((MAX_SUPPORTED_AMBISONIC_ORDER + 1) * (MAX_SUPPORTED_AMBISONIC_ORDER + 1)) as usize;
 
-/// Polyphase rational sample rate converter.
+/// Polyphase rational sample rate converter with fixed source and destination rates.
 ///
-/// Pre-allocates and designs FIR interpolating filters at rate-change events to ensure
-/// zero heap allocations on real-time execution loops.
+/// Designs the polyphase FIR interpolating filter once at construction so the rate ratio and
+/// per-channel history frame count remain immutable for the lifetime of the instance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resampler {
+    source_frequency: i32,
+    destination_frequency: i32,
     up_rate: usize,
     down_rate: usize,
     time_modulo_up_rate: usize,
     last_processed_sample: usize,
     num_channels: usize,
     coeffs_per_phase: usize,
-    transposed_filter_coeffs: AudioBuffer,
-    temporary_filter_coeffs: AudioBuffer,
+    transposed_filter_coeffs: Vec<f32>,
     state: AudioBuffer,
 }
 
-impl Default for Resampler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Resampler {
-    /// Constructs a new `Resampler` instance.
-    pub fn new() -> Self {
-        let mut state = AudioBuffer::new(MAX_NUM_CHANNELS, MAX_SUPPORTED_NUM_FRAMES);
-        state.clear();
+    /// Constructs a new `Resampler` configured for fixed `source_frequency` and
+    /// `destination_frequency` rates.
+    ///
+    /// Filter coefficients and channel history state are allocated only when `source_frequency`
+    /// and `destination_frequency` differ.
+    ///
+    /// # Arguments
+    /// * `source_frequency` - Input sample rate in Hz (must be positive).
+    /// * `destination_frequency` - Output sample rate in Hz (must be positive).
+    /// * `num_channels` - Initial number of audio channels to process (must be positive).
+    pub fn new(source_frequency: i32, destination_frequency: i32, num_channels: usize) -> Self {
+        assert!(source_frequency > 0);
+        assert!(destination_frequency > 0);
+        assert!(num_channels > 0);
+        assert!(
+            Self::are_sample_rates_supported(source_frequency, destination_frequency),
+            "Unsupported sample rate conversion: {} -> {}",
+            source_frequency,
+            destination_frequency
+        );
+
+        let gcd = find_gcd(destination_frequency, source_frequency) as usize;
+        let up_rate = (destination_frequency as usize) / gcd;
+        let down_rate = (source_frequency as usize) / gcd;
+
+        let (coeffs_per_phase, transposed_filter_coeffs, state) = if up_rate == down_rate {
+            (0, Vec::new(), AudioBuffer::new(0, 0))
+        } else {
+            let (coeffs_per_phase, transposed_filter_coeffs) =
+                Self::generate_interpolating_filter(source_frequency, up_rate, down_rate);
+            let state = AudioBuffer::new(num_channels, coeffs_per_phase - 1);
+            (coeffs_per_phase, transposed_filter_coeffs, state)
+        };
+
         Self {
-            up_rate: 0,
-            down_rate: 0,
+            source_frequency,
+            destination_frequency,
+            up_rate,
+            down_rate,
             time_modulo_up_rate: 0,
             last_processed_sample: 0,
-            num_channels: 0,
-            coeffs_per_phase: 0,
-            transposed_filter_coeffs: AudioBuffer::new(NUM_MONO_CHANNELS, MAX_SUPPORTED_NUM_FRAMES),
-            temporary_filter_coeffs: AudioBuffer::new(NUM_MONO_CHANNELS, MAX_SUPPORTED_NUM_FRAMES),
+            num_channels,
+            coeffs_per_phase,
+            transposed_filter_coeffs,
             state,
         }
     }
 
+    /// Returns the fixed input sample rate in Hz.
+    pub fn source_frequency(&self) -> i32 {
+        self.source_frequency
+    }
+
+    /// Returns the fixed output sample rate in Hz.
+    pub fn destination_frequency(&self) -> i32 {
+        self.destination_frequency
+    }
+
     /// Resamples `input` and writes the results into `output`.
+    ///
+    /// # Arguments
+    /// * `input` - Planar input audio buffer with `self.num_channels` channels.
+    /// * `output` - Planar output audio buffer sized between [`Self::get_next_output_length`] and
+    ///   [`Self::get_max_output_length`] frames.
     pub fn process(&mut self, input: &AudioBuffer, output: &mut AudioBuffer) {
         assert_eq!(input.num_channels(), self.num_channels);
         let input_length = input.num_frames();
@@ -85,8 +122,7 @@ impl Resampler {
 
         let mut input_sample = self.last_processed_sample;
         let mut output_sample = 0;
-        let filter_ch = self.transposed_filter_coeffs.channel(0);
-        let filter_coefficients = filter_ch.as_slice();
+        let filter_coefficients = self.transposed_filter_coeffs.as_slice();
 
         // TODO(b/525080422): Optimize by swapping loops to process channel-by-channel and using
         // local accumulation to avoid calling channel_mut in the inner loop.
@@ -164,6 +200,9 @@ impl Resampler {
     }
 
     /// Returns the maximum possible length of the resampled output block.
+    ///
+    /// # Arguments
+    /// * `input_length` - Number of input frames per channel.
     pub fn get_max_output_length(&self, input_length: usize) -> usize {
         if self.up_rate == self.down_rate {
             return input_length;
@@ -173,6 +212,9 @@ impl Resampler {
     }
 
     /// Returns the exact length of the next resampled output block.
+    ///
+    /// # Arguments
+    /// * `input_length` - Number of input frames per channel.
     pub fn get_next_output_length(&self, input_length: usize) -> usize {
         if self.up_rate == self.down_rate {
             return input_length;
@@ -191,38 +233,34 @@ impl Resampler {
         }
     }
 
-    /// Configures the resampler rates and input channel count.
-    pub fn set_rate_and_num_channels(
-        &mut self,
-        source_frequency: i32,
-        destination_frequency: i32,
-        num_channels: usize,
-    ) {
-        assert!(source_frequency > 0);
-        assert!(destination_frequency > 0);
+    /// Updates the number of audio channels processed by this resampler.
+    ///
+    /// Resizes the internal history buffer when `num_channels` changes and the sample rates
+    /// differ. Because the sample rates (and thus per-channel history frame count and channel
+    /// stride) are fixed at construction, existing channels' history is preserved and any newly
+    /// added channels are zero-initialized.
+    ///
+    /// # Arguments
+    /// * `num_channels` - Number of audio channels to process (must be positive).
+    pub fn set_num_channels(&mut self, num_channels: usize) {
         assert!(num_channels > 0);
-
-        let gcd = find_gcd(destination_frequency, source_frequency) as usize;
-        let dest = (destination_frequency as usize) / gcd;
-        let src = (source_frequency as usize) / gcd;
-
-        let old_state_size = if self.coeffs_per_phase > 0 { self.coeffs_per_phase - 1 } else { 0 };
-        if dest != self.up_rate || src != self.down_rate {
-            self.up_rate = dest;
-            self.down_rate = src;
-            if self.up_rate != self.down_rate {
-                self.generate_interpolating_filter(source_frequency);
-            }
-            self.time_modulo_up_rate = 0;
+        if self.num_channels == num_channels {
+            return;
         }
-
-        if self.num_channels != num_channels {
-            self.num_channels = num_channels;
-            self.initialize_state_buffer(old_state_size);
+        self.num_channels = num_channels;
+        if self.up_rate != self.down_rate {
+            // `coeffs_per_phase` is fixed at construction, so `state`'s frame count and
+            // 64-byte-aligned channel stride never change; `AudioBuffer::resize` keeps existing
+            // channels in-place and zero-fills newly appended channels.
+            self.state.resize(num_channels, self.coeffs_per_phase - 1);
         }
     }
 
     /// Returns whether the rate conversion from `source` to `destination` is supported.
+    ///
+    /// # Arguments
+    /// * `source` - Input sample rate in Hz (must be positive).
+    /// * `destination` - Output sample rate in Hz (must be positive).
     pub fn are_sample_rates_supported(source: i32, destination: i32) -> bool {
         assert!(source > 0 && destination > 0);
         let max_rate = source.max(destination) / find_gcd(source, destination);
@@ -238,88 +276,81 @@ impl Resampler {
         self.state.clear();
     }
 
-    fn initialize_state_buffer(&mut self, old_state_num_frames: usize) {
-        if self.up_rate == self.down_rate || self.num_channels == 0 {
-            return;
-        }
-        let new_state_num_frames =
-            if self.coeffs_per_phase > 0 { self.coeffs_per_phase - 1 } else { 0 };
-        if old_state_num_frames != new_state_num_frames {
-            let min_size = new_state_num_frames.min(old_state_num_frames);
-            let max_size = new_state_num_frames.max(old_state_num_frames);
-            for channel in 0..self.num_channels {
-                let mut state_ch = self.state.channel_mut(channel);
-                let slice = state_ch.as_mut_slice();
-                assert!(slice.len() >= max_size);
-                for value in slice.iter_mut().take(max_size).skip(min_size) {
-                    *value = 0.0;
-                }
-            }
-        }
-    }
-
-    fn generate_interpolating_filter(&mut self, sample_rate: i32) {
-        let max_rate = self.up_rate.max(self.down_rate);
+    fn generate_interpolating_filter(
+        sample_rate: i32,
+        up_rate: usize,
+        down_rate: usize,
+    ) -> (usize, Vec<f32>) {
+        let max_rate = up_rate.max(down_rate);
         let cutoff_frequency = (sample_rate as f32) / (2 * max_rate) as f32;
         let mut filter_length = max_rate * TRANSITION_BANDWIDTH_RATIO;
         filter_length += filter_length % 2;
 
-        self.temporary_filter_coeffs.clear();
-        self.generate_sinc_filter(cutoff_frequency, sample_rate as f32, filter_length);
+        let sinc_coeffs = Self::generate_sinc_filter(
+            cutoff_frequency,
+            sample_rate as f32,
+            filter_length,
+            up_rate,
+        );
 
         // Pad out the filter length so that it can be arranged in polyphase fashion.
-        // The polyphase decomposition has `self.up_rate` branches, so the per-branch
-        // length must be derived from `self.up_rate`. Deriving it from `max_rate`
+        // The polyphase decomposition has `up_rate` branches, so the per-branch
+        // length must be derived from `up_rate`. Deriving it from `max_rate`
         // would drop the tail of the filter whenever `down_rate > up_rate`.
-        let transposed_length = filter_length + self.up_rate - (filter_length % self.up_rate);
-        self.coeffs_per_phase = transposed_length / self.up_rate;
-        self.arrange_filter_as_polyphase(filter_length);
+        let transposed_length = filter_length + up_rate - (filter_length % up_rate);
+        let coeffs_per_phase = transposed_length / up_rate;
+        let transposed_filter_coeffs =
+            Self::arrange_filter_as_polyphase(&sinc_coeffs, up_rate, coeffs_per_phase);
+        (coeffs_per_phase, transposed_filter_coeffs)
     }
 
-    fn arrange_filter_as_polyphase(&mut self, filter_length: usize) {
-        self.transposed_filter_coeffs.clear();
-        for i in 0..self.up_rate {
-            for j in 0..self.coeffs_per_phase {
-                if j * self.up_rate + i < filter_length {
-                    let coeff_idx = (self.coeffs_per_phase - 1 - j) + i * self.coeffs_per_phase;
-                    self.transposed_filter_coeffs.channel_mut(0)[coeff_idx] =
-                        self.temporary_filter_coeffs[0][j * self.up_rate + i];
-                }
+    fn arrange_filter_as_polyphase(
+        sinc_coeffs: &[f32],
+        up_rate: usize,
+        coeffs_per_phase: usize,
+    ) -> Vec<f32> {
+        let filter_length = sinc_coeffs.len();
+        let mut dst = vec![0.0_f32; up_rate * coeffs_per_phase];
+        for i in 0..up_rate {
+            let phase_offset = i * coeffs_per_phase;
+            for j in 0..coeffs_per_phase {
+                let coeff_idx = phase_offset + (coeffs_per_phase - 1 - j);
+                let tap_idx = j * up_rate + i;
+                dst[coeff_idx] = if tap_idx < filter_length { sinc_coeffs[tap_idx] } else { 0.0 };
             }
         }
+        dst
     }
 
     fn generate_sinc_filter(
-        &mut self,
         cutoff_frequency: f32,
         sample_rate: f32,
         filter_length: usize,
-    ) {
+        up_rate: usize,
+    ) -> Vec<f32> {
         assert!(sample_rate > 0.0);
         let angular_cutoff_frequency = std::f32::consts::TAU * cutoff_frequency / sample_rate;
         let half_filter_length = filter_length / 2;
 
-        {
-            let mut filter_ch = self.temporary_filter_coeffs.channel_mut(0);
-            let slice = filter_ch.as_mut_slice();
-            generate_hann_window(true, filter_length, slice);
+        let mut coeffs = vec![0.0_f32; filter_length];
+        generate_hann_window(true, filter_length, &mut coeffs);
 
-            for i in 0..filter_length {
-                if i == half_filter_length {
-                    slice[half_filter_length] *= angular_cutoff_frequency;
-                } else {
-                    let denominator = i as f32 - (filter_length as f32 / 2.0);
-                    assert!(denominator.abs() > EPSILON_FLOAT);
-                    slice[i] *= (angular_cutoff_frequency * denominator).sin() / denominator;
-                }
-            }
-
-            let sum: f32 = slice[..filter_length].iter().sum();
-            let normalizing_factor = (self.up_rate as f32) / sum;
-            for value in slice.iter_mut().take(filter_length) {
-                *value *= normalizing_factor;
+        for (i, sample) in coeffs.iter_mut().enumerate() {
+            if i == half_filter_length {
+                *sample *= angular_cutoff_frequency;
+            } else {
+                let denominator = i as f32 - (half_filter_length as f32);
+                assert!(denominator.abs() > EPSILON_FLOAT);
+                *sample *= (angular_cutoff_frequency * denominator).sin() / denominator;
             }
         }
+
+        let sum: f32 = coeffs.iter().sum();
+        let normalizing_factor = (up_rate as f32) / sum;
+        for value in coeffs.iter_mut() {
+            *value *= normalizing_factor;
+        }
+        coeffs
     }
 }
 
@@ -329,13 +360,13 @@ impl Resampler {
 mod test {
 
     use super::*;
+    use crate::renderer::obr::common::constants::NUM_MONO_CHANNELS;
     use googletest::prelude::*;
     use rstest::rstest;
 
     #[gtest]
     fn test_resampler_identity_passthrough() {
-        let mut r = Resampler::new();
-        r.set_rate_and_num_channels(48000, 48000, 1);
+        let mut r = Resampler::new(48000, 48000, 1);
 
         let mut input = AudioBuffer::new(1, 10);
         input.copy_from_2d(&[vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]]);
@@ -363,8 +394,7 @@ mod test {
 
     #[gtest]
     fn test_resampler_upsample_constant_dc_signal() {
-        let mut r = Resampler::new();
-        r.set_rate_and_num_channels(24000, 48000, 1); // 1:2 upsampling
+        let mut r = Resampler::new(24000, 48000, 1); // 1:2 upsampling
 
         let input_len = 64;
         let mut input = AudioBuffer::new(1, input_len);
@@ -427,8 +457,7 @@ mod test {
         assert!(Resampler::are_sample_rates_supported(source_rate, destination_rate));
         let input_length = (source_rate / 10) as usize;
         let input = generate_sine_wave(TONE_FREQUENCY_HZ, source_rate, input_length);
-        let mut resampler = Resampler::new();
-        resampler.set_rate_and_num_channels(source_rate, destination_rate, NUM_MONO_CHANNELS);
+        let mut resampler = Resampler::new(source_rate, destination_rate, NUM_MONO_CHANNELS);
         let mut output =
             AudioBuffer::new(NUM_MONO_CHANNELS, resampler.get_next_output_length(input_length));
 
@@ -456,8 +485,7 @@ mod test {
     ) {
         let input_length = (source_rate / 10) as usize;
         let input = generate_sine_wave(tone_frequency_hz, source_rate, input_length);
-        let mut resampler = Resampler::new();
-        resampler.set_rate_and_num_channels(source_rate, destination_rate, NUM_MONO_CHANNELS);
+        let mut resampler = Resampler::new(source_rate, destination_rate, NUM_MONO_CHANNELS);
         let mut output =
             AudioBuffer::new(NUM_MONO_CHANNELS, resampler.get_next_output_length(input_length));
 
@@ -495,12 +523,10 @@ mod test {
     ) {
         let input_length = 4410;
         let input = generate_sine_wave(TONE_FREQUENCY_HZ, source_rate, input_length);
-        let mut one_shot = Resampler::new();
-        one_shot.set_rate_and_num_channels(source_rate, destination_rate, NUM_MONO_CHANNELS);
+        let mut one_shot = Resampler::new(source_rate, destination_rate, NUM_MONO_CHANNELS);
         let mut one_shot_output =
             AudioBuffer::new(NUM_MONO_CHANNELS, one_shot.get_next_output_length(input_length));
-        let mut chunked = Resampler::new();
-        chunked.set_rate_and_num_channels(source_rate, destination_rate, NUM_MONO_CHANNELS);
+        let mut chunked = Resampler::new(source_rate, destination_rate, NUM_MONO_CHANNELS);
         let mut chunked_output = Vec::new();
 
         // Resample the entire input in a single pass as the reference output.
@@ -527,5 +553,62 @@ mod test {
         for (i, &actual) in chunked_output.iter().enumerate() {
             expect_that!(actual, near(one_shot_output[0][i], EPSILON_FLOAT));
         }
+    }
+
+    #[gtest]
+    fn new_with_identity_sample_rates_retains_zero_capacity_buffers() {
+        let resampler = Resampler::new(48000, 48000, 16);
+
+        expect_that!(resampler.state.num_channels(), eq(0));
+        expect_that!(resampler.state.num_frames(), eq(0));
+        expect_true!(resampler.transposed_filter_coeffs.is_empty());
+    }
+
+    #[gtest]
+    fn new_with_non_identity_rates_allocates_exact_filter_and_state_dimensions() {
+        let resampler = Resampler::new(48000, 44100, 16);
+
+        expect_that!(resampler.source_frequency(), eq(48000));
+        expect_that!(resampler.destination_frequency(), eq(44100));
+        expect_that!(resampler.state.num_channels(), eq(16));
+        expect_that!(resampler.state.num_frames(), eq(14));
+        expect_that!(resampler.transposed_filter_coeffs.len(), eq(2205));
+    }
+
+    #[gtest]
+    fn set_num_channels_preserves_existing_history_and_zero_initializes_new_channels() {
+        let mut resampler = Resampler::new(48000, 44100, 4);
+        let mut input = AudioBuffer::new(4, 32);
+        input.copy_from_2d(&[vec![1.0; 32], vec![2.0; 32], vec![3.0; 32], vec![4.0; 32]]);
+        let mut output = AudioBuffer::new(4, resampler.get_next_output_length(32));
+        resampler.process(&input, &mut output);
+
+        resampler.set_num_channels(2);
+        resampler.set_num_channels(6);
+
+        expect_that!(resampler.state.num_channels(), eq(6));
+        expect_that!(resampler.state.num_frames(), eq(14));
+        expect_that!(resampler.state.channel(0).as_slice(), eq(&[1.0; 14][..]));
+        expect_that!(resampler.state.channel(1).as_slice(), eq(&[2.0; 14][..]));
+        for ch in 2..6 {
+            expect_that!(resampler.state.channel(ch).as_slice(), eq(&[0.0; 14][..]));
+        }
+    }
+
+    #[gtest]
+    fn set_num_channels_on_identity_resampler_retains_zero_capacity_state() {
+        let mut resampler = Resampler::new(48000, 48000, 2);
+
+        resampler.set_num_channels(16);
+
+        expect_that!(resampler.state.num_channels(), eq(0));
+        expect_that!(resampler.state.num_frames(), eq(0));
+        expect_true!(resampler.transposed_filter_coeffs.is_empty());
+    }
+
+    #[gtest]
+    #[should_panic(expected = "Unsupported sample rate conversion")]
+    fn new_panics_on_unsupported_sample_rate_ratio() {
+        let _ = Resampler::new(44100, 44101, 1);
     }
 }

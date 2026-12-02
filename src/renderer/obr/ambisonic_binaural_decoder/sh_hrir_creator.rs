@@ -32,11 +32,12 @@ const HRIR_NATIVE_SAMPLE_RATE_HZ: i32 = 48000;
 /// * `encoded_bytes` - Rice-encoded planar filter asset starting with `[num_channels,
 ///   blocks_per_channel]`.
 /// * `target_sample_rate` - Desired output sampling rate; resamples if different from 48 kHz.
-/// * `resampler` - Reusable resampler instance used when `target_sample_rate` differs from 48 kHz.
+/// * `resampler` - Lazily initialized, reusable resampler cache. Remains `None` at 48 kHz; if
+///   `Some`, its configured source and destination rates must match `(48000, target_sample_rate)`.
 pub fn create_sh_hrirs_from_encoded_bytes(
     encoded_bytes: &[u8],
     target_sample_rate: SampleRate,
-    resampler: &mut Resampler,
+    resampler: &mut Option<Resampler>,
 ) -> Option<AudioBuffer> {
     let sh_hrirs = RiceFilterDecoder::decode_to_audio_buffer(encoded_bytes)?;
     let num_channels = sh_hrirs.num_channels();
@@ -57,12 +58,20 @@ pub fn create_sh_hrirs_from_encoded_bytes(
             HRIR_NATIVE_SAMPLE_RATE_HZ,
             target_sample_rate_hz
         );
-        resampler.reset_state();
-        resampler.set_rate_and_num_channels(
-            HRIR_NATIVE_SAMPLE_RATE_HZ,
-            target_sample_rate_hz,
-            num_channels,
-        );
+        let resampler = match resampler {
+            Some(existing) => {
+                assert_eq!(existing.source_frequency(), HRIR_NATIVE_SAMPLE_RATE_HZ);
+                assert_eq!(existing.destination_frequency(), target_sample_rate_hz);
+                existing.set_num_channels(num_channels);
+                existing.reset_state();
+                existing
+            }
+            None => resampler.insert(Resampler::new(
+                HRIR_NATIVE_SAMPLE_RATE_HZ,
+                target_sample_rate_hz,
+                num_channels,
+            )),
+        };
         let mut resampled =
             AudioBuffer::new(num_channels, resampler.get_next_output_length(sh_hrir_length));
         resampler.process(&sh_hrirs, &mut resampled);
@@ -84,10 +93,15 @@ pub fn create_sh_hrirs_from_encoded_bytes(
 }
 
 /// Synthesizes an `AudioBuffer` of planar SH-HRIR filters from embedded Rice-encoded assets.
+///
+/// # Arguments
+/// * `filename` - Name of the embedded binaural filter asset (e.g., `"3OAAmbientL"`).
+/// * `target_sample_rate` - Desired output sampling rate; resamples if different from 48 kHz.
+/// * `resampler` - Lazily initialized, reusable resampler cache.
 pub fn create_sh_hrirs_from_assets(
     filename: &str,
     target_sample_rate: SampleRate,
-    resampler: &mut Resampler,
+    resampler: &mut Option<Resampler>,
 ) -> Option<AudioBuffer> {
     let wrapper = BinauralFiltersWrapper::new();
     let data = wrapper.get_file(filename)?;
@@ -140,7 +154,7 @@ mod test {
     }
 
     fn load_hrirs(asset_name: &str, target_sample_rate_hz: u32) -> AudioBuffer {
-        let mut resampler = Resampler::new();
+        let mut resampler = None;
         create_sh_hrirs_from_assets(
             asset_name,
             SampleRate::new(target_sample_rate_hz).unwrap(),
@@ -227,7 +241,7 @@ mod test {
 
     #[googletest::test]
     fn create_sh_hrirs_from_encoded_bytes_returns_none_on_invalid_bytes() {
-        let mut resampler = Resampler::new();
+        let mut resampler = None;
         let target_rate = SampleRate::new(48000).unwrap();
 
         expect_true!(create_sh_hrirs_from_encoded_bytes(&[], target_rate, &mut resampler).is_none());
@@ -238,7 +252,7 @@ mod test {
 
     #[googletest::test]
     fn create_sh_hrirs_from_encoded_bytes_returns_none_on_non_ambisonic_channel_count() {
-        let mut resampler = Resampler::new();
+        let mut resampler = None;
         let target_rate = SampleRate::new(48000).unwrap();
 
         // 2 channels, 1 block each: 2 header bytes + two 33-byte blocks of zeros = 68 bytes.
@@ -259,7 +273,7 @@ mod test {
     #[googletest::test]
     #[should_panic(expected = "Unsupported sampling rates for loading HRIRs")]
     fn create_sh_hrirs_from_encoded_bytes_panics_on_unsupported_sample_rate() {
-        let mut resampler = Resampler::new();
+        let mut resampler = None;
         let unsupported_rate = SampleRate::new(44101).unwrap();
 
         // 1 channel (0OA, order 0 -> (0+1)^2 = 1 channel), 1 block of zeros.
@@ -275,7 +289,7 @@ mod test {
 
     #[googletest::test]
     fn create_sh_hrirs_from_assets_returns_none_for_missing_asset() {
-        let mut resampler = Resampler::new();
+        let mut resampler = None;
         let target_rate = SampleRate::new(48000).unwrap();
 
         expect_true!(create_sh_hrirs_from_assets(
@@ -284,5 +298,46 @@ mod test {
             &mut resampler
         )
         .is_none());
+    }
+
+    #[googletest::test]
+    fn create_sh_hrirs_from_assets_leaves_resampler_none_at_native_rate() {
+        let mut resampler = None;
+        let native_rate = SampleRate::new(HRIR_NATIVE_RATE_HZ).unwrap();
+
+        let hrirs = create_sh_hrirs_from_assets("3OAAmbientL", native_rate, &mut resampler);
+
+        expect_true!(hrirs.is_some());
+        expect_true!(resampler.is_none());
+    }
+
+    #[googletest::test]
+    fn create_sh_hrirs_from_assets_reuses_resampler_across_varying_channel_counts() {
+        let mut shared_resampler = None;
+        let target_rate = SampleRate::new(44100).unwrap();
+        let expected_1oa_l = load_hrirs("1OADirectL", 44100);
+        let expected_3oa_l = load_hrirs("3OADirectL", 44100);
+        let expected_1oa_r = load_hrirs("1OADirectR", 44100);
+
+        let actual_1oa_l =
+            create_sh_hrirs_from_assets("1OADirectL", target_rate, &mut shared_resampler).unwrap();
+        let actual_3oa_l =
+            create_sh_hrirs_from_assets("3OADirectL", target_rate, &mut shared_resampler).unwrap();
+        let actual_1oa_r =
+            create_sh_hrirs_from_assets("1OADirectR", target_rate, &mut shared_resampler).unwrap();
+
+        expect_true!(shared_resampler.is_some());
+        expect_that!(actual_1oa_l, eq(&expected_1oa_l));
+        expect_that!(actual_3oa_l, eq(&expected_3oa_l));
+        expect_that!(actual_1oa_r, eq(&expected_1oa_r));
+    }
+
+    #[googletest::test]
+    #[should_panic]
+    fn create_sh_hrirs_from_assets_panics_when_cached_resampler_rate_mismatches() {
+        let mut resampler = Some(Resampler::new(48000, 96000, 4));
+        let target_rate = SampleRate::new(44100).unwrap();
+
+        let _ = create_sh_hrirs_from_assets("1OADirectL", target_rate, &mut resampler);
     }
 }

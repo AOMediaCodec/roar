@@ -51,7 +51,7 @@ pub struct ObrImpl {
     world_rotation: Quaternion,
     audio_elements: Vec<ObrAudioElement>,
     processing_groups: Vec<ProcessingGroup>,
-    resampler: Resampler,
+    resampler: Option<Resampler>,
     fft_manager: FftManager,
     scratch_group_output: AudioBuffer,
 }
@@ -71,7 +71,7 @@ impl ObrImpl {
             world_rotation: Quaternion::identity(),
             audio_elements: Vec::new(),
             processing_groups: Vec::new(),
-            resampler: Resampler::new(),
+            resampler: None,
             fft_manager: FftManager::new(size_usize),
             scratch_group_output: AudioBuffer::new(2, size_usize),
         }
