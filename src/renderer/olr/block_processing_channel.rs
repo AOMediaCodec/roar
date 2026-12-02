@@ -18,7 +18,7 @@
 //! over sequential audio processing blocks.
 
 use crate::common::definitions::{
-    OarError, PolarCoordinate, SampleRate, Samples, METADATA_QUEUE_CAPACITY,
+    OarError, PlanarBufferMut, PolarCoordinate, SampleRate, Samples, METADATA_QUEUE_CAPACITY,
 };
 use crate::renderer::olr::gain_calculator::GainCalculator;
 use crate::renderer::olr::interpret_object_metadata::InterpretObjectMetadata;
@@ -127,7 +127,7 @@ impl BlockProcessingChannel {
     /// * `sample_rate` - The audio sample rate in Hz.
     /// * `offset` - The absolute sample offset of this audio block.
     /// * `input` - The mono input audio buffer for this object channel.
-    /// * `output` - The multi-channel output buffer to accumulate the panned audio into.
+    /// * `output` - The multi-channel planar output buffer to accumulate the panned audio into.
     ///
     /// # Errors
     ///
@@ -137,7 +137,7 @@ impl BlockProcessingChannel {
         _sample_rate: SampleRate,
         offset: u64,
         input: &[f32],
-        output: &mut [f32],
+        output: &mut PlanarBufferMut<'_, '_>,
     ) -> Result<(), OarError> {
         let start_sample = offset;
         let num_samples = input.len();
@@ -147,12 +147,10 @@ impl BlockProcessingChannel {
 
         self.refill_processing_queue(start_sample)?;
 
-        // TODO(b/525080422): Replace with a `while let` expression.
-        while !self.processing_queue.is_empty() {
-            let last_sample = self.processing_queue.front().unwrap().last_sample();
-            let block = self.processing_queue.front_mut().unwrap();
+        while let Some(block) = self.processing_queue.front_mut() {
+            let last_sample = block.last_sample();
 
-            block.process(start_sample, input, num_samples, 1, output)?;
+            block.process(start_sample, input, num_samples, output)?;
 
             if last_sample < end_sample {
                 self.processing_queue.pop_front();
@@ -198,7 +196,10 @@ mod test {
         let mut chan = BlockProcessingChannel::new(Arc::new(VogPanner));
         let coord = PolarCoordinate::new_from_floats(0.0, 0.0, 1.0).unwrap();
         let input = [1.0; 10];
-        let mut output = [0.0; 10];
+        let mut out_ch0 = [0.0; 10];
+        let mut out_slices = [&mut out_ch0[..]];
+        let mut output =
+            PlanarBufferMut::new(&mut out_slices, 1, Samples::new(10).unwrap()).unwrap();
         chan.process(SampleRate::new(48000).unwrap(), 0, &input, &mut output).unwrap();
 
         let result =
@@ -214,12 +215,15 @@ mod test {
         chan.add_metadata(SampleRate::new(48000).unwrap(), coord, Samples::new(10).unwrap())
             .unwrap();
         let input = [2.0; 10];
-        let mut output = [0.0; 10];
+        let mut out_ch0 = [0.0; 10];
+        let mut out_slices = [&mut out_ch0[..]];
+        let mut output =
+            PlanarBufferMut::new(&mut out_slices, 1, Samples::new(10).unwrap()).unwrap();
 
         let result = chan.process(SampleRate::new(48000).unwrap(), 0, &input, &mut output);
 
         assert_ok!(result);
-        for val in output {
+        for val in out_ch0 {
             expect_that!(val, near(2.0, EPSILON));
         }
     }

@@ -24,11 +24,12 @@ use crate::renderer::audio_renderer_api::AudioRenderer;
 use crate::renderer::olr::block_processing_channel::BlockProcessingChannel;
 use crate::renderer::olr::custom_gain_calculator::CustomGainCalculator;
 use crate::renderer::olr::gain_calculator::GainCalculator;
-use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Represents a registered object-based audio element and its per-object processing channels.
 #[derive(Debug)]
 struct ObjectElement {
+    id: u32,
     channels: Vec<BlockProcessingChannel>,
 }
 
@@ -43,15 +44,20 @@ pub struct ObjectRenderer {
     output_layout: OutputLayout,
     gain_calculator: Arc<dyn GainCalculator>,
     sample_rate: SampleRate,
-    elements: HashMap<u32, ObjectElement>,
-    channel_out_buffer: Vec<f32>,
-    sorted_element_ids: Vec<u32>,
+    elements: Vec<ObjectElement>,
+    max_block_size: usize,
     output_channels: usize,
     offset: u64,
 }
 
 impl ObjectRenderer {
     /// Creates a new `ObjectRenderer` for the specified target output layout.
+    ///
+    /// # Arguments
+    ///
+    /// * `output_layout` - The target loudspeaker layout.
+    /// * `sample_rate` - The audio engine sampling rate.
+    /// * `max_block_size` - The maximum number of samples per channel in a single render call.
     ///
     /// # Errors
     ///
@@ -63,14 +69,12 @@ impl ObjectRenderer {
     ) -> Result<Self, OarError> {
         let gain_calculator = Arc::new(CustomGainCalculator::new(output_layout)?);
         let output_channels = gain_calculator.gains_count();
-        let initial_scratch_size = output_channels * max_block_size.value() as usize;
         Ok(ObjectRenderer {
             output_layout,
             gain_calculator,
             sample_rate,
-            elements: HashMap::new(),
-            channel_out_buffer: vec![0.0; initial_scratch_size],
-            sorted_element_ids: Vec::new(),
+            elements: Vec::new(),
+            max_block_size: max_block_size.value() as usize,
             output_channels,
             offset: 0,
         })
@@ -81,15 +85,23 @@ impl AudioRenderer for ObjectRenderer {
     fn add_element(&mut self, id: u32, config: &AudioElementConfig) -> Result<(), OarError> {
         match config {
             AudioElementConfig::ObjectBased(cfg) => {
-                let mut channels = Vec::new();
+                let mut channels = Vec::with_capacity(cfg.num_objects().get());
                 for _ in 0..cfg.num_objects().get() {
                     channels.push(BlockProcessingChannel::new(Arc::clone(&self.gain_calculator)));
                 }
-                if !self.elements.contains_key(&id) {
-                    self.sorted_element_ids.push(id);
-                    self.sorted_element_ids.sort();
+                // Maintain elements sorted by ascending ID so `render()` maps planar input
+                // channels in a deterministic order without a separate HashMap or ID-index vector.
+                match self.elements.iter().position(|e| e.id >= id) {
+                    Some(pos) if self.elements[pos].id == id => {
+                        self.elements[pos].channels = channels;
+                    }
+                    Some(pos) => {
+                        self.elements.insert(pos, ObjectElement { id, channels });
+                    }
+                    None => {
+                        self.elements.push(ObjectElement { id, channels });
+                    }
                 }
-                self.elements.insert(id, ObjectElement { channels });
                 Ok(())
             }
             _ => Err(OarError::NotSupported),
@@ -102,7 +114,7 @@ impl AudioRenderer for ObjectRenderer {
         positions: &ObjectPosition,
         duration: Samples,
     ) -> Result<(), OarError> {
-        if let Some(element) = self.elements.get_mut(&id) {
+        if let Some(element) = self.elements.iter_mut().find(|e| e.id == id) {
             match positions {
                 ObjectPosition::Polar(polar_coords) => {
                     for (channel, &coord) in element.channels.iter_mut().zip(polar_coords.iter()) {
@@ -127,52 +139,26 @@ impl AudioRenderer for ObjectRenderer {
         }
 
         let samples = inputs.num_samples();
-        if samples == 0 {
+        if samples == 0 || samples > self.max_block_size {
             return Err(OarError::InvalidParameter);
         }
 
-        let required_size = self.output_channels * samples;
         if output.num_channels() != self.output_channels || output.num_samples() != samples {
-            return Err(OarError::InvalidParameter);
-        }
-
-        if self.channel_out_buffer.len() < required_size {
             return Err(OarError::InvalidParameter);
         }
 
         output.fill(0.0);
 
         let mut global_chan_idx = 0;
-        for &id in &self.sorted_element_ids {
-            if let Some(element) = self.elements.get_mut(&id) {
-                let num_objects = element.channels.len();
-                for local_idx in 0..num_objects {
-                    if global_chan_idx >= inputs.num_channels() {
-                        return Err(OarError::InvalidParameter);
-                    }
-                    let input_channel = inputs.channel(global_chan_idx);
-                    global_chan_idx += 1;
-
-                    // TODO(b/525080422): Optimize by passing the output buffer directly into
-                    // process to avoid scratch buffer overhead and accumulation copy loop.
-                    self.channel_out_buffer[..required_size].fill(0.0);
-                    element.channels[local_idx].process(
-                        self.sample_rate,
-                        self.offset,
-                        input_channel,
-                        &mut self.channel_out_buffer[..required_size],
-                    )?;
-
-                    // Accumulate into output channel-by-channel
-                    for out_idx in 0..self.output_channels {
-                        let out_slice = output.channel_mut(out_idx);
-                        let temp_start = out_idx * samples;
-                        let temp_slice = &self.channel_out_buffer[temp_start..temp_start + samples];
-                        for (dst, src) in out_slice.iter_mut().zip(temp_slice.iter()) {
-                            *dst += src;
-                        }
-                    }
+        for element in &mut self.elements {
+            for channel in &mut element.channels {
+                if global_chan_idx >= inputs.num_channels() {
+                    return Err(OarError::InvalidParameter);
                 }
+                let input_channel = inputs.channel(global_chan_idx);
+                global_chan_idx += 1;
+
+                channel.process(self.sample_rate, self.offset, input_channel, output)?;
             }
         }
 
@@ -281,5 +267,41 @@ mod test {
         rdr.render(validated_inputs, &mut out_planar).unwrap();
 
         expect_eq!(rdr.offset, 8);
+    }
+
+    #[gtest]
+    fn test_object_renderer_orders_elements_by_ascending_id_when_added_out_of_order() {
+        let sample_rate = SampleRate::new(48000).unwrap();
+        let samples_4 = Samples::new(4).unwrap();
+        let mut rdr = ObjectRenderer::new(OutputLayout::Stereo, sample_rate, samples_4).unwrap();
+        let config = AudioElementConfig::ObjectBased(ObjectBasedConfig::new(1, None).unwrap());
+        rdr.add_element(20, &config).unwrap();
+        rdr.add_element(10, &config).unwrap();
+        let pos_left =
+            ObjectPosition::Polar(vec![PolarCoordinate::new_from_floats(30.0, 0.0, 1.0).unwrap()]);
+        let pos_right =
+            ObjectPosition::Polar(vec![PolarCoordinate::new_from_floats(-30.0, 0.0, 1.0).unwrap()]);
+        rdr.update_element_positions(10, &pos_left, samples_4).unwrap();
+        rdr.update_element_positions(20, &pos_right, samples_4).unwrap();
+        let input_ch0_for_id10 = [2.0f32; 4];
+        let input_ch1_for_id20 = [5.0f32; 4];
+        let inputs = [&input_ch0_for_id10[..], &input_ch1_for_id20[..]];
+        let validated_inputs = PlanarBufferRef::new(&inputs, 2, samples_4).unwrap();
+        let mut left_out = [0.0f32; 4];
+        let mut right_out = [0.0f32; 4];
+        let mut out_slices = [&mut left_out[..], &mut right_out[..]];
+        let mut out_planar = PlanarBufferMut::new(&mut out_slices, 2, samples_4).unwrap();
+
+        let result = rdr.render(validated_inputs, &mut out_planar);
+
+        assert_ok!(result);
+        expect_that!(left_out[0], near(2.0f32, EPSILON));
+        expect_that!(left_out[1], near(2.0f32, EPSILON));
+        expect_that!(left_out[2], near(2.0f32, EPSILON));
+        expect_that!(left_out[3], near(2.0f32, EPSILON));
+        expect_that!(right_out[0], near(5.0f32, EPSILON));
+        expect_that!(right_out[1], near(5.0f32, EPSILON));
+        expect_that!(right_out[2], near(5.0f32, EPSILON));
+        expect_that!(right_out[3], near(5.0f32, EPSILON));
     }
 }
