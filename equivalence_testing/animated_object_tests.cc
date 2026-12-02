@@ -255,16 +255,13 @@ TEST(AnimatedObjectTest, MotionVariations_RenderEquivalentlyAcrossAllLayouts) {
 // Tests subframe metadata processing (every 32 samples) across motion
 // variations.
 // Note: Subframe processing is tested on loudspeaker rendering only because
-// liboar's binaural backend (OBR) crashes when passed sub-frame blocks
-// (ABSL_CHECK_EQ in ObrImpl::Process).
+// liboar's binaural backend (OBR) ignores subframe metadata.
 TEST(AnimatedObjectTest,
      SubframeProcessing_RendersEquivalentlyAcrossLoudspeakerLayouts) {
   const size_t num_renders = kDefaultNumRenders;
   const uint32_t total_duration = num_renders * kSamplesPerChannel;
-  const std::vector<roar_layout_t> layouts = {ck_roar_layout_stereo,
-                                              ck_roar_layout_51};
 
-  for (auto layout : layouts) {
+  for (const auto& layout : GetAllLoudspeakerLayouts()) {
     for (const auto& test_case : GetAllObjectMotionVariations(total_duration)) {
       roar_config_t config = {};
       config.target_layout = layout;
@@ -316,18 +313,9 @@ TEST(AnimatedObjectTest,
 }
 
 // Two consecutive animated polar moves: -90 -> 0 for 2 renders, then 0 -> 90
-// for 2 renders.
+// for 2 renders across loudspeaker (OLR) and binaural (OBR) layouts.
 TEST(AnimatedObjectTest,
      ConsecutiveLinearMoves_RenderSequentiallyAcrossBlocks) {
-  roar_config_t config = {};
-  config.target_layout = ck_roar_layout_binaural;
-  config.samples_per_channel = kSamplesPerChannel;
-  config.sampling_rate = kSampleRate;
-
-  roar_audio_element_config_t element_config = {};
-  element_config.type = ck_roar_object_based;
-  element_config.obc.num_objects = 1;
-
   const size_t num_renders_per_move = 2;
   const uint32_t move_duration = num_renders_per_move * kSamplesPerChannel;
   const size_t num_renders = 2 * num_renders_per_move;
@@ -350,10 +338,19 @@ TEST(AnimatedObjectTest,
           move_duration),
   };
 
-  RunAnimatedObjectTest(
-      config, element_config, metadata_seq, num_renders,
-      /*metadata_unit_to_process=*/std::nullopt,
-      "ConsecutiveLinearMoves_RenderSequentiallyAcrossBlocks");
+  for (const auto& config :
+       GetAllOutputConfigs(kSamplesPerChannel, kSampleRate)) {
+    roar_audio_element_config_t element_config = {};
+    element_config.type = ck_roar_object_based;
+    element_config.obc.num_objects = 1;
+
+    std::string error_message = absl::StrFormat(
+        "ConsecutiveLinearMoves (Layout: %d)", config.target_layout);
+
+    RunAnimatedObjectTest(config, element_config, metadata_seq, num_renders,
+                          /*metadata_unit_to_process=*/std::nullopt,
+                          error_message);
+  }
 }
 
 // Tests equivalence for multiple animated objects moving concurrently along

@@ -56,6 +56,25 @@ std::vector<roar_layout_t> GetAllOutputLayouts() {
           ck_roar_layout_binaural};
 }
 
+std::vector<roar_layout_t> GetAllLoudspeakerLayouts() {
+  return {
+      ck_roar_layout_mono,
+      ck_roar_layout_stereo,
+      ck_roar_layout_51,
+      ck_roar_layout_512,
+      ck_roar_layout_514,
+      ck_roar_layout_71,
+      ck_roar_layout_712,
+      ck_roar_layout_714,
+      ck_roar_layout_312,
+      ck_roar_layout_916,
+      ck_roar_layout_a293,
+      ck_roar_layout_sound_system_e_451,
+      ck_roar_layout_sound_system_f_370,
+      ck_roar_layout_sound_system_g_490,
+  };
+}
+
 std::vector<roar_config_t> GetAllOutputConfigs(uint32_t samples_per_channel,
                                                uint32_t sampling_rate) {
   auto output_layouts = GetAllOutputLayouts();

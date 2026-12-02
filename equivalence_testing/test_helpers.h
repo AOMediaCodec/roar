@@ -75,6 +75,9 @@ std::vector<roar_layout_t> GetAllChannelBasedInputs();
 // Returns all valid output layouts (including binaural).
 std::vector<roar_layout_t> GetAllOutputLayouts();
 
+// Returns all valid loudspeaker layouts.
+std::vector<roar_layout_t> GetAllLoudspeakerLayouts();
+
 // Returns all valid output layouts, wrapped into the config.
 std::vector<roar_config_t> GetAllOutputConfigs(
     uint32_t samples_per_channel = 1024, uint32_t sampling_rate = 48000);
