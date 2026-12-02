@@ -20,7 +20,7 @@ use crate::common::definitions::{
     CartesianCoordinate, Degrees, Distance, OarError, PolarCoordinate,
 };
 use crate::renderer::olr::convex_hull::{solve_convex_hull, SpeakerNode};
-use crate::renderer::olr::gain_calculator::{GainCalculator, VogPanner};
+use crate::renderer::olr::gain_calculator::GainCalculator;
 use crate::renderer::olr::SENTINEL_ANGLE_DEGREES;
 use crate::utility::oar_utils::normalized_polar_to_cartesian_float32;
 
@@ -33,6 +33,11 @@ pub struct VbapRegion2D {
 
 impl VbapRegion2D {
     /// Creates a new 2D panning region.
+    ///
+    /// # Arguments
+    ///
+    /// * `speaker_indices` - Indices of the two speakers forming this region.
+    /// * `speaker_positions` - 3D Cartesian coordinates of the two speakers.
     ///
     /// # Errors
     ///
@@ -60,53 +65,20 @@ impl VbapRegion2D {
 
         Ok(VbapRegion2D { speaker_indices, inv_matrix })
     }
-}
 
-// TODO: Replace the argument with a PolarCoordinate.
-impl GainCalculator for VbapRegion2D {
-    fn calculate_gains(
-        &self,
-        azimuth: Degrees,
-        elevation: Degrees,
-        distance: Distance,
-        gains: &mut [f32],
-    ) -> Result<(), OarError> {
-        let cart: CartesianCoordinate =
-            PolarCoordinate::new(azimuth, elevation, distance)?.try_into()?;
-        let xyz = [cart.x(), cart.y()];
-
-        if gains.len() < 2 {
-            return Err(OarError::InvalidParameter);
-        }
-
-        gains[0] = xyz[0] * self.inv_matrix[0] + xyz[1] * self.inv_matrix[2];
-        gains[1] = xyz[0] * self.inv_matrix[1] + xyz[1] * self.inv_matrix[3];
-
-        let mut has_negative = false;
-        for g in gains.iter_mut().take(2) {
-            if *g < 0.0 {
-                *g = 0.0;
-                has_negative = true;
-            }
-        }
-
-        if has_negative {
-            Err(OarError::InvalidParameter)
+    /// Projects a 2D Cartesian source vector `(x, y)` onto this region's speaker pair.
+    ///
+    /// Returns `Some([g0, g1])` when both unnormalized gains are non-negative, or `None`
+    /// when the source lies outside this region.
+    #[inline]
+    fn calculate_gains_from_xy(&self, x: f32, y: f32) -> Option<[f32; 2]> {
+        let g0 = x * self.inv_matrix[0] + y * self.inv_matrix[2];
+        let g1 = x * self.inv_matrix[1] + y * self.inv_matrix[3];
+        if g0 >= 0.0 && g1 >= 0.0 {
+            Some([g0, g1])
         } else {
-            Ok(())
+            None
         }
-    }
-
-    fn gains_count(&self) -> usize {
-        2
-    }
-
-    fn speaker_indices(&self) -> &[usize] {
-        &self.speaker_indices
-    }
-
-    fn is_convex_hull(&self) -> bool {
-        false
     }
 }
 
@@ -114,7 +86,7 @@ impl GainCalculator for VbapRegion2D {
 #[derive(Debug)]
 pub struct VbapPanner2D {
     speakers: Vec<SpeakerNode>, // Polar coordinates (x=azimuth, y=elevation)
-    regions: Vec<Box<dyn GainCalculator>>,
+    regions: Vec<VbapRegion2D>,
     is_convex_hull: bool,
     speaker_indices: Vec<usize>,
 }
@@ -123,7 +95,7 @@ impl VbapPanner2D {
     /// Creates a new `VbapPanner2D` for the given list of speakers.
     pub fn new(speakers: Vec<SpeakerNode>) -> Self {
         let n = speakers.len();
-        let mut regions: Vec<Box<dyn GainCalculator>> = Vec::new();
+        let mut regions: Vec<VbapRegion2D> = Vec::new();
         let speaker_indices = (0..n).collect::<Vec<_>>();
 
         let is_convex_hull = if n > 0 {
@@ -178,7 +150,7 @@ impl VbapPanner2D {
                             [ordered_idx1, ordered_idx2],
                             [cartesian_positions[ordered_idx1], cartesian_positions[ordered_idx2]],
                         ) {
-                            regions.push(Box::new(region));
+                            regions.push(region);
                         }
                     }
                 }
@@ -195,12 +167,10 @@ impl VbapPanner2D {
                         [idx1, idx2],
                         [cartesian_positions[idx1], cartesian_positions[idx2]],
                     ) {
-                        regions.push(Box::new(region));
+                        regions.push(region);
                     }
                 }
             }
-        } else if n == 1 {
-            regions.push(Box::new(VogPanner));
         }
 
         VbapPanner2D { speakers, regions, is_convex_hull, speaker_indices }
@@ -226,23 +196,26 @@ impl GainCalculator for VbapPanner2D {
         }
         gains[..n].fill(0.0);
 
+        if n == 0 {
+            return Ok(());
+        }
+        if n == 1 {
+            gains[0] = 1.0;
+            return Ok(());
+        }
+
+        let cart: CartesianCoordinate =
+            PolarCoordinate::new(azimuth, elevation, distance)?.try_into()?;
+        let x = cart.x();
+        let y = cart.y();
+
         let mut success = false;
-        let mut r_gains = [0.0; 2];
-
         for region in &self.regions {
-            let s = region.gains_count();
-            if region.calculate_gains(azimuth, elevation, distance, &mut r_gains[..s]).is_ok() {
-                let norm = if s == 2 {
-                    (r_gains[0] * r_gains[0] + r_gains[1] * r_gains[1]).sqrt()
-                } else {
-                    r_gains[0]
-                };
-
+            if let Some(r_gains) = region.calculate_gains_from_xy(x, y) {
+                let norm = (r_gains[0] * r_gains[0] + r_gains[1] * r_gains[1]).sqrt();
                 if norm > 0.0 {
-                    let indices = region.speaker_indices();
-                    for j in 0..s {
-                        gains[indices[j]] += r_gains[j] / norm;
-                    }
+                    gains[region.speaker_indices[0]] += r_gains[0] / norm;
+                    gains[region.speaker_indices[1]] += r_gains[1] / norm;
                     success = true;
                     break;
                 }
@@ -259,9 +232,7 @@ impl GainCalculator for VbapPanner2D {
                     closest_spk_idx = j;
                 }
             }
-            if n > 0 {
-                gains[closest_spk_idx] = 1.0;
-            }
+            gains[closest_spk_idx] = 1.0;
         }
 
         Ok(())

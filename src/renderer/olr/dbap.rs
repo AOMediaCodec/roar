@@ -80,35 +80,27 @@ impl GainCalculator for DbapPanner {
         let source_polar = PolarCoordinate::new(azimuth, elevation, distance)?;
         let source_cart: CartesianCoordinate = source_polar.try_into()?;
 
-        // Calculate Euclidean distance and weight for each speaker.
-        let mut sum_of_weights = 0.0;
-        self.speaker_cartesian.iter().zip(gains.iter_mut()).for_each(|(&sp_cart, gain)| {
+        // Calculate inverse squared Euclidean distance weight for each speaker.
+        // Clamping squared distance to 0.01 is equivalent to clamping distance to 0.1
+        // and squaring, avoiding a per-speaker square root.
+        let mut norm_sq = 0.0f32;
+        for (&sp_cart, gain) in self.speaker_cartesian.iter().zip(gains.iter_mut()) {
             let dx = sp_cart.x() - source_cart.x();
             let dy = sp_cart.y() - source_cart.y();
             let dz = sp_cart.z() - source_cart.z();
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            let dist_clamped = dist.max(0.1);
-            let weight = 1.0 / (dist_clamped * dist_clamped);
+            let dist_sq_clamped = (dx * dx + dy * dy + dz * dz).max(0.01);
+            let weight = 1.0 / dist_sq_clamped;
             *gain = weight;
-            sum_of_weights += weight;
-        });
-
-        // Normalize weights relative to the sum of weights
-        if sum_of_weights > 0.0 {
-            gains.iter_mut().take(self.speakers.len()).for_each(|g| {
-                *g /= sum_of_weights;
-            });
-        } else {
-            gains[..self.speakers.len()].fill(0.0);
-            return Ok(());
+            norm_sq += weight * weight;
         }
 
-        // L2 normalize for energy conservation
-        let l2_norm = gains.iter().take(self.speakers.len()).map(|&g| g * g).sum::<f32>().sqrt();
+        // L2 normalize directly for energy conservation (omitting the intermediate
+        // sum-of-weights normalization, which cancels out under L2 normalization).
+        let l2_norm = norm_sq.sqrt();
         if l2_norm > 1e-10 {
-            gains.iter_mut().take(self.speakers.len()).for_each(|g| {
+            for g in gains.iter_mut().take(self.speakers.len()) {
                 *g /= l2_norm;
-            });
+            }
         } else {
             gains[..self.speakers.len()].fill(0.0);
         }

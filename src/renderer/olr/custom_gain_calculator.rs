@@ -348,6 +348,18 @@ fn linalg_norm(v: &[f32]) -> f32 {
     v.iter().map(|&x| x * x).sum::<f32>().sqrt()
 }
 
+/// Mirrors rear-hemisphere azimuths into the front hemisphere for open (non-convex-hull) layouts.
+fn adjust_vbap_azimuth(azimuth: f32, is_convex_hull: bool) -> f32 {
+    if !is_convex_hull {
+        if azimuth > 90.0 && azimuth <= 180.0 {
+            return 180.0 - azimuth;
+        } else if (-180.0..-90.0).contains(&azimuth) {
+            return -180.0 - azimuth;
+        }
+    }
+    azimuth
+}
+
 impl GainCalculator for CustomGainCalculator {
     fn calculate_gains(
         &self,
@@ -415,8 +427,6 @@ impl GainCalculator for CustomGainCalculator {
                 continue;
             }
 
-            let mut vbap_gains = [0.0f32; MAX_OUTPUT_CHANNEL_COUNT];
-            let mut dbap_gains = [0.0f32; MAX_OUTPUT_CHANNEL_COUNT];
             let mut gains_2d = [0.0f32; MAX_OUTPUT_CHANNEL_COUNT];
 
             let current_elevation = if layer_cnt < 0 { new_elevation } else { elevation.value() };
@@ -427,22 +437,6 @@ impl GainCalculator for CustomGainCalculator {
             if current_elevation > max || current_elevation < min {
                 current_distance *= Radians::from(current_elevation_deg).value().cos();
             }
-
-            // Calculate VBAP
-            let mut final_azimuth = azimuth.value();
-            if !ly.vbap_panner.is_convex_hull() {
-                if final_azimuth > 90.0 && final_azimuth <= 180.0 {
-                    final_azimuth = 180.0 - final_azimuth;
-                } else if (-180.0..-90.0).contains(&final_azimuth) {
-                    final_azimuth = -180.0 - final_azimuth;
-                }
-            }
-            let _ = ly.vbap_panner.calculate_gains(
-                Degrees::new(final_azimuth)?,
-                current_elevation_deg,
-                Distance::ONE,
-                &mut vbap_gains[..m],
-            );
 
             // Calculate DBAP distance and alpha
             if current_distance < 0.5 {
@@ -459,22 +453,49 @@ impl GainCalculator for CustomGainCalculator {
                 }
             }
 
-            // Calculate DBAP
-            let _ = ly.dbap_panner.calculate_gains(
-                azimuth,
-                current_elevation_deg,
-                Distance::new(dbap_dist).unwrap(),
-                &mut dbap_gains[..m],
-            );
-
-            // Combine VBAP + DBAP
-            for j in 0..m {
-                gains_2d[j] = alpha * vbap_gains[j] + (1.0 - alpha) * dbap_gains[j];
-            }
-            let gain_2d_norm = linalg_norm(&gains_2d[..m]);
-            if gain_2d_norm > 1e-10 {
-                for gain_2d in gains_2d[..m].iter_mut() {
-                    *gain_2d /= gain_2d_norm;
+            // Skip the inactive panner and the redundant blend/re-normalization pass when `alpha`
+            // is at either endpoint (both panners already return L2-normalized gains).
+            if alpha >= 1.0 {
+                let final_azimuth =
+                    adjust_vbap_azimuth(azimuth.value(), ly.vbap_panner.is_convex_hull());
+                let _ = ly.vbap_panner.calculate_gains(
+                    Degrees::new(final_azimuth)?,
+                    current_elevation_deg,
+                    Distance::ONE,
+                    &mut gains_2d[..m],
+                );
+            } else if alpha <= 0.0 {
+                let _ = ly.dbap_panner.calculate_gains(
+                    azimuth,
+                    current_elevation_deg,
+                    Distance::new(dbap_dist).unwrap(),
+                    &mut gains_2d[..m],
+                );
+            } else {
+                let mut vbap_gains = [0.0f32; MAX_OUTPUT_CHANNEL_COUNT];
+                let mut dbap_gains = [0.0f32; MAX_OUTPUT_CHANNEL_COUNT];
+                let final_azimuth =
+                    adjust_vbap_azimuth(azimuth.value(), ly.vbap_panner.is_convex_hull());
+                let _ = ly.vbap_panner.calculate_gains(
+                    Degrees::new(final_azimuth)?,
+                    current_elevation_deg,
+                    Distance::ONE,
+                    &mut vbap_gains[..m],
+                );
+                let _ = ly.dbap_panner.calculate_gains(
+                    azimuth,
+                    current_elevation_deg,
+                    Distance::new(dbap_dist).unwrap(),
+                    &mut dbap_gains[..m],
+                );
+                for j in 0..m {
+                    gains_2d[j] = alpha * vbap_gains[j] + (1.0 - alpha) * dbap_gains[j];
+                }
+                let gain_2d_norm = linalg_norm(&gains_2d[..m]);
+                if gain_2d_norm > 1e-10 {
+                    for gain_2d in gains_2d[..m].iter_mut() {
+                        *gain_2d /= gain_2d_norm;
+                    }
                 }
             }
 
@@ -559,5 +580,40 @@ mod test {
         assert_ok!(result);
         expect_that!(gains[0], near(std::f32::consts::FRAC_1_SQRT_2, EPSILON));
         expect_that!(gains[1], near(std::f32::consts::FRAC_1_SQRT_2, EPSILON));
+    }
+
+    #[gtest]
+    fn custom_gain_calculator_zero_distance_uses_dbap_only_for_equal_stereo_gains() {
+        let calculator = CustomGainCalculator::new(OutputLayout::Stereo).unwrap();
+        let mut gains = [0.0; 2];
+
+        let result = calculator.calculate_gains(
+            Degrees::new(30.0).unwrap(),
+            Degrees::ZERO,
+            Distance::new(0.0).unwrap(),
+            &mut gains,
+        );
+
+        assert_ok!(result);
+        expect_that!(gains[0], near(std::f32::consts::FRAC_1_SQRT_2, EPSILON));
+        expect_that!(gains[1], near(std::f32::consts::FRAC_1_SQRT_2, EPSILON));
+    }
+
+    #[gtest]
+    fn custom_gain_calculator_mid_distance_blends_vbap_and_dbap_with_unit_energy() {
+        let calculator = CustomGainCalculator::new(OutputLayout::Stereo).unwrap();
+        let mut gains = [0.0; 2];
+
+        let result = calculator.calculate_gains(
+            Degrees::new(30.0).unwrap(),
+            Degrees::ZERO,
+            Distance::new(0.5).unwrap(),
+            &mut gains,
+        );
+
+        assert_ok!(result);
+        expect_gt!(gains[0], gains[1]);
+        expect_gt!(gains[1], 0.0);
+        expect_that!(gains[0] * gains[0] + gains[1] * gains[1], near(1.0, EPSILON));
     }
 }
