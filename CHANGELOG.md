@@ -17,10 +17,15 @@ Valid sections are:
 
 Changes in the repo not yet in a release will appear here.
 
+## [1.2.0] - 2026-12-02
+
 ### [Changed]
 
 -   Allow a higher upper limit for `samples_per_channel` (16384->65536) (but
     it's not recommended).
+-   Various rendering performance optimizations, resulting in about 10–15%
+    faster rendering for binaural and 70–95% faster rendering of objects to
+    loudspeakers.
 
 ## [1.1.0] - 2026-10-29
 

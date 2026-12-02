@@ -33,7 +33,7 @@ bazelisk run -c opt equivalence_testing/benchmarks:benchmarks  # benchmarks
 1.  Add `aom-roar` to your `MODULE.bazel`:
 
     ```
-    bazel_dep(name = "aom-roar", version = "1.0.0")
+    bazel_dep(name = "aom-roar", version = "1.2.0")
     git_override(
         module_name = "aom-roar",
         commit = "<commit_sha>",
@@ -81,7 +81,7 @@ Add `aom-roar` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-aom-roar = "1.1.0"
+aom-roar = "1.2.0"
 ```
 
 Or to depend on a specific Git revision directly:
