@@ -51,7 +51,7 @@ pub struct ProcessingGroup {
     buffer_size_per_channel: Samples,
     sampling_rate: SampleRate,
     ambisonic_mix_bed: AudioBuffer,
-    ambisonic_mix_bed_head_locked: AudioBuffer,
+    ambisonic_mix_bed_head_locked: Option<AudioBuffer>,
     ambisonic_encoder: Option<AmbisonicEncoder>,
     ambisonic_encoder_input_buffer: AudioBuffer,
     ambisonic_encoder_head_locked: Option<AmbisonicEncoder>,
@@ -64,6 +64,13 @@ pub struct ProcessingGroup {
 
 impl ProcessingGroup {
     /// Constructs a new `ProcessingGroup`.
+    ///
+    /// # Parameters
+    /// * `key` - Group key specifying the shared Ambisonic order and binaural filter profile.
+    /// * `audio_element_indices` - Indices into the renderer's `audio_elements` slice belonging to
+    ///   this group.
+    /// * `buffer_size_per_channel` - Number of samples per channel processed per block.
+    /// * `sampling_rate` - Audio sample rate in Hz.
     pub fn new(
         key: ProcessingGroupKey,
         audio_element_indices: Vec<usize>,
@@ -78,16 +85,13 @@ impl ProcessingGroup {
             buffer_size_per_channel,
             sampling_rate,
             ambisonic_mix_bed: AudioBuffer::new(num_ambisonic_channels, size_usize),
-            ambisonic_mix_bed_head_locked: AudioBuffer::new(num_ambisonic_channels, size_usize),
+            ambisonic_mix_bed_head_locked: None,
             ambisonic_encoder: None,
             ambisonic_encoder_input_buffer: AudioBuffer::default(),
             ambisonic_encoder_head_locked: None,
             ambisonic_encoder_input_buffer_head_locked: AudioBuffer::default(),
             ambisonic_rotator: None,
             ambisonic_binaural_decoder: None,
-            // TODO(b/525080422): Pre-allocate these vectors to avoid heap allocations in the render
-            // path. Could we know the number of input channels before creation to avoid allocating
-            // a maximum capacity?
             world_locked_indices: Vec::new(),
             head_locked_indices: Vec::new(),
         }
@@ -139,6 +143,15 @@ impl ProcessingGroup {
     }
 
     /// Processes world/head-locked audio elements in this group into a binaural `output_buffer`.
+    ///
+    /// # Parameters
+    /// * `input_buffer` - Planar input buffer containing all renderer input channels.
+    /// * `audio_elements` - Slice of configured audio elements for the renderer.
+    /// * `head_tracking_enabled` - Whether world-locked sound fields should rotate with
+    ///   `world_rotation`.
+    /// * `world_rotation` - Listener head orientation quaternion.
+    /// * `output_buffer` - 2-channel stereo output buffer for this group.
+    /// * `fft_manager` - Shared FFT manager for frequency-domain binaural convolution.
     pub fn process(
         &mut self,
         input_buffer: &AudioBuffer,
@@ -151,28 +164,21 @@ impl ProcessingGroup {
         assert_eq!(output_buffer.num_channels(), NUM_BINAURAL_CHANNELS);
         assert_eq!(output_buffer.num_frames(), self.buffer_size_per_channel.value() as usize);
 
-        self.ambisonic_mix_bed.clear();
-        self.ambisonic_mix_bed_head_locked.clear();
-
-        self.world_locked_indices.clear();
-        Self::populate_encoder_source_channel_indices(
-            &self.audio_element_indices,
-            audio_elements,
-            Some(false),
-            &mut self.world_locked_indices,
-        );
-        if !self.world_locked_indices.is_empty() && self.ambisonic_encoder.is_some() {
+        if !self.world_locked_indices.is_empty()
+            && let Some(enc) = &mut self.ambisonic_encoder
+        {
             for (i, &src_idx) in self.world_locked_indices.iter().enumerate() {
                 let src = input_buffer.channel(src_idx);
                 let mut dst = self.ambisonic_encoder_input_buffer.channel_mut(i);
                 dst.as_mut_slice().copy_from_slice(src.as_slice());
             }
-            if let Some(enc) = &mut self.ambisonic_encoder {
-                enc.process_planar_audio_data(
-                    &self.ambisonic_encoder_input_buffer,
-                    &mut self.ambisonic_mix_bed,
-                );
-            }
+            // `AmbisonicEncoder::process_planar_audio_data` clears `ambisonic_mix_bed`.
+            enc.process_planar_audio_data(
+                &self.ambisonic_encoder_input_buffer,
+                &mut self.ambisonic_mix_bed,
+            );
+        } else {
+            self.ambisonic_mix_bed.clear();
         }
 
         for &ae_index in &self.audio_element_indices {
@@ -180,39 +186,6 @@ impl ProcessingGroup {
             if audio_element.is_ambisonics() && !audio_element.is_head_locked() {
                 for channel in 0..audio_element.get_number_of_input_channels() {
                     let mut bed_ch = self.ambisonic_mix_bed.channel_mut(channel);
-                    let src_ch =
-                        input_buffer.channel(audio_element.get_first_channel_index() + channel);
-                    bed_ch.add_assign_view(&src_ch);
-                }
-            }
-        }
-
-        self.head_locked_indices.clear();
-        Self::populate_encoder_source_channel_indices(
-            &self.audio_element_indices,
-            audio_elements,
-            Some(true),
-            &mut self.head_locked_indices,
-        );
-        if !self.head_locked_indices.is_empty() && self.ambisonic_encoder_head_locked.is_some() {
-            for (i, &src_idx) in self.head_locked_indices.iter().enumerate() {
-                let src = input_buffer.channel(src_idx);
-                let mut dst = self.ambisonic_encoder_input_buffer_head_locked.channel_mut(i);
-                dst.as_mut_slice().copy_from_slice(src.as_slice());
-            }
-            if let Some(enc) = &mut self.ambisonic_encoder_head_locked {
-                enc.process_planar_audio_data(
-                    &self.ambisonic_encoder_input_buffer_head_locked,
-                    &mut self.ambisonic_mix_bed_head_locked,
-                );
-            }
-        }
-
-        for &ae_index in &self.audio_element_indices {
-            let audio_element = &audio_elements[ae_index];
-            if audio_element.is_ambisonics() && audio_element.is_head_locked() {
-                for channel in 0..audio_element.get_number_of_input_channels() {
-                    let mut bed_ch = self.ambisonic_mix_bed_head_locked.channel_mut(channel);
                     let src_ch =
                         input_buffer.channel(audio_element.get_first_channel_index() + channel);
                     bed_ch.add_assign_view(&src_ch);
@@ -228,7 +201,31 @@ impl ProcessingGroup {
             }
         }
 
-        self.ambisonic_mix_bed += &self.ambisonic_mix_bed_head_locked;
+        // Mix head-locked elements after rotation so they remain fixed to the listener's head.
+        if !self.head_locked_indices.is_empty()
+            && let Some(enc) = &mut self.ambisonic_encoder_head_locked
+            && let Some(hl_bed) = &mut self.ambisonic_mix_bed_head_locked
+        {
+            for (i, &src_idx) in self.head_locked_indices.iter().enumerate() {
+                let src = input_buffer.channel(src_idx);
+                let mut dst = self.ambisonic_encoder_input_buffer_head_locked.channel_mut(i);
+                dst.as_mut_slice().copy_from_slice(src.as_slice());
+            }
+            enc.process_planar_audio_data(&self.ambisonic_encoder_input_buffer_head_locked, hl_bed);
+            self.ambisonic_mix_bed += hl_bed;
+        }
+
+        for &ae_index in &self.audio_element_indices {
+            let audio_element = &audio_elements[ae_index];
+            if audio_element.is_ambisonics() && audio_element.is_head_locked() {
+                for channel in 0..audio_element.get_number_of_input_channels() {
+                    let mut bed_ch = self.ambisonic_mix_bed.channel_mut(channel);
+                    let src_ch =
+                        input_buffer.channel(audio_element.get_first_channel_index() + channel);
+                    bed_ch.add_assign_view(&src_ch);
+                }
+            }
+        }
 
         if let Some(dec) = &mut self.ambisonic_binaural_decoder {
             dec.process_audio_buffer(&self.ambisonic_mix_bed, output_buffer, fft_manager);
@@ -237,11 +234,21 @@ impl ProcessingGroup {
 
     /// Updates Ambisonic encoder source positions and channel inputs for both world-locked and
     /// head-locked elements in this processing group.
+    ///
+    /// # Parameters
+    /// * `audio_elements` - Slice of configured audio elements for the renderer.
     pub fn update_ambisonic_encoder(
         &mut self,
         audio_elements: &[ObrAudioElement],
     ) -> Result<(), OarError> {
         let ambisonic_order = self.key.ambisonic_order as usize;
+        self.world_locked_indices.clear();
+        Self::populate_encoder_source_channel_indices(
+            &self.audio_element_indices,
+            audio_elements,
+            false,
+            &mut self.world_locked_indices,
+        );
         Self::update_encoder_for_lock_mode(
             &self.audio_element_indices,
             self.buffer_size_per_channel,
@@ -250,6 +257,13 @@ impl ProcessingGroup {
             false,
             &mut self.ambisonic_encoder,
             &mut self.ambisonic_encoder_input_buffer,
+        );
+        self.head_locked_indices.clear();
+        Self::populate_encoder_source_channel_indices(
+            &self.audio_element_indices,
+            audio_elements,
+            true,
+            &mut self.head_locked_indices,
         );
         Self::update_encoder_for_lock_mode(
             &self.audio_element_indices,
@@ -260,6 +274,20 @@ impl ProcessingGroup {
             &mut self.ambisonic_encoder_head_locked,
             &mut self.ambisonic_encoder_input_buffer_head_locked,
         );
+        // Allocate the head-locked scratch mix bed only when head-locked encoded elements exist;
+        // head-locked Ambisonics mix directly into `ambisonic_mix_bed` after rotation.
+        if self.ambisonic_encoder_head_locked.is_some() {
+            if self.ambisonic_mix_bed_head_locked.is_none() {
+                let num_ambisonic_channels =
+                    get_num_periphonic_components(self.key.ambisonic_order);
+                self.ambisonic_mix_bed_head_locked = Some(AudioBuffer::new(
+                    num_ambisonic_channels,
+                    self.buffer_size_per_channel.value() as usize,
+                ));
+            }
+        } else {
+            self.ambisonic_mix_bed_head_locked = None;
+        }
         Ok(())
     }
 }
@@ -333,14 +361,12 @@ impl ProcessingGroup {
     fn populate_encoder_source_channel_indices(
         audio_element_indices: &[usize],
         audio_elements: &[ObrAudioElement],
-        filter_head_locked: Option<bool>,
+        head_locked: bool,
         out_indices: &mut Vec<usize>,
     ) {
         for &ae_index in audio_element_indices {
             let ae = &audio_elements[ae_index];
-            if let Some(target_locked) = filter_head_locked
-                && ae.is_head_locked() != target_locked
-            {
+            if ae.is_head_locked() != head_locked {
                 continue;
             }
             if ae.uses_ambisonic_encoder() {
@@ -1219,5 +1245,39 @@ mod test {
             }
         }
         expect_that!(outputs_differ, eq(true));
+    }
+
+    #[gtest]
+    fn head_locked_mix_bed_allocated_only_for_head_locked_encoded_elements() {
+        let key = ProcessingGroupKey {
+            ambisonic_order: 1,
+            filter_profile: BinauralFilterProfile::Direct,
+        };
+        let mut group = ProcessingGroup::new(key, vec![0], get_buffer_size(), get_sample_rate());
+        let world_locked_layout = vec![layout_element(
+            InputLayout::Stereo,
+            BinauralFilterProfile::Direct,
+            HeadphonesRenderingMode::WorldLocked,
+        )];
+        let head_locked_ambisonics = vec![ambisonics_element(
+            HighOrderAmbisonics::Order1,
+            BinauralFilterProfile::Direct,
+            HeadphonesRenderingMode::HeadLocked,
+        )];
+        let head_locked_object = vec![mono_object_element(
+            BinauralFilterProfile::Direct,
+            HeadphonesRenderingMode::HeadLocked,
+        )];
+
+        expect_true!(group.ambisonic_mix_bed_head_locked.is_none());
+
+        expect_true!(group.update_ambisonic_encoder(&world_locked_layout).is_ok());
+        expect_true!(group.ambisonic_mix_bed_head_locked.is_none());
+
+        expect_true!(group.update_ambisonic_encoder(&head_locked_ambisonics).is_ok());
+        expect_true!(group.ambisonic_mix_bed_head_locked.is_none());
+
+        expect_true!(group.update_ambisonic_encoder(&head_locked_object).is_ok());
+        expect_true!(group.ambisonic_mix_bed_head_locked.is_some());
     }
 }
