@@ -86,6 +86,17 @@ cc_test(
 )
 
 cc_test(
+    name = "object_panning_tests",
+    srcs = ["object_panning_tests.cc"],
+    deps = [
+        ":test_helpers",
+        "@abseil-cpp//absl/strings:str_format",
+        "@aom-roar//include:roar",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "resampling_tests",
     srcs = ["resampling_tests.cc"],
     deps = [
