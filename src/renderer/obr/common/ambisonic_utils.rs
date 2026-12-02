@@ -17,7 +17,23 @@
 
 use super::misc_math::factorial;
 
+/// Precomputed Schmidt semi-normalized (`SN3D`) normalization factors for `degree <= 4`,
+/// indexed by `[degree][order.abs()]`: `1.0` when `order == 0`, otherwise
+/// `sqrt(2 * (degree - |order|)! / (degree + |order|)!)`.
+const SN3D_NORM_LUT: [[f32; 5]; 5] = [
+    [1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32],
+    [1.0_f32, 1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32],
+    [1.0_f32, 5.773502588e-01_f32, 2.886751294e-01_f32, 0.0_f32, 0.0_f32],
+    [1.0_f32, 4.082483053e-01_f32, 1.290994436e-01_f32, 5.270462856e-02_f32, 0.0_f32],
+    [1.0_f32, 3.162277639e-01_f32, 7.453560084e-02_f32, 1.992047764e-02_f32, 7.042952348e-03_f32],
+];
+
 /// Computes the Ambisonic Channel Number (ACN) sequence index from a degree and order.
+///
+/// # Parameters
+/// * `degree` - Non-negative spherical harmonic degree `l >= 0`.
+/// * `order` - Spherical harmonic order `m` in `-degree..=degree`.
+#[inline]
 pub fn acn_sequence(degree: i32, order: i32) -> i32 {
     assert!(degree >= 0);
     assert!(-degree <= order && order <= degree);
@@ -25,11 +41,23 @@ pub fn acn_sequence(degree: i32, order: i32) -> i32 {
 }
 
 /// Computes the normalization factor for Schmidt semi-normalized harmonics (`sn3d`).
+///
+/// # Parameters
+/// * `degree` - Non-negative spherical harmonic degree `l >= 0`.
+/// * `order` - Spherical harmonic order `m` in `-degree..=degree`.
+#[inline]
 pub fn sn3d_normalization(degree: i32, order: i32) -> f32 {
     assert!(degree >= 0);
     assert!(-degree <= order && order <= degree);
-    let factor = if order == 0 { 1.0_f32 } else { 0.0_f32 };
-    ((2.0 - factor) * factorial(degree - order.abs()) / factorial(degree + order.abs())).sqrt()
+    if order == 0 {
+        return 1.0;
+    }
+    let abs_order = order.unsigned_abs() as usize;
+    let degree_usize = degree as usize;
+    if degree_usize < SN3D_NORM_LUT.len() {
+        return SN3D_NORM_LUT[degree_usize][abs_order];
+    }
+    (2.0 * factorial(degree - order.abs()) / factorial(degree + order.abs())).sqrt()
 }
 
 /// Returns the number of spherical harmonics components for a periphonic Ambisonic
@@ -82,6 +110,10 @@ mod test {
         expect_near!(sn3d_normalization(1, 0), 1.0, 1e-6);
         expect_near!(sn3d_normalization(1, 1), 1.0, 1e-6);
         expect_near!(sn3d_normalization(2, 1), (1.0 / 3.0_f32).sqrt(), 1e-6);
+        expect_near!(sn3d_normalization(2, -2), (1.0 / 12.0_f32).sqrt(), 1e-6);
+        expect_near!(sn3d_normalization(3, 3), (1.0 / 360.0_f32).sqrt(), 1e-6);
+        expect_near!(sn3d_normalization(4, -4), (1.0 / 20160.0_f32).sqrt(), 1e-6);
+        expect_near!(sn3d_normalization(5, 1), (1.0 / 15.0_f32).sqrt(), 1e-6);
     }
 
     #[gtest]
