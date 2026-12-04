@@ -30,8 +30,6 @@ pub struct DbapPanner {
     speakers: Vec<SpeakerNode>,
     /// Pre-allocated 3D Cartesian positions of the speakers to avoid dynamic allocation.
     speaker_cartesian: Vec<CartesianCoordinate>,
-    /// Speaker indices mapping.
-    speaker_indices: Vec<usize>,
 }
 
 impl DbapPanner {
@@ -54,9 +52,8 @@ impl DbapPanner {
                 )
             })
             .collect::<Vec<_>>();
-        let speaker_indices = (0..speakers.len()).collect::<Vec<_>>();
 
-        DbapPanner { speakers, speaker_cartesian, speaker_indices }
+        DbapPanner { speakers, speaker_cartesian }
     }
 }
 
@@ -110,10 +107,6 @@ impl GainCalculator for DbapPanner {
 
     fn gains_count(&self) -> usize {
         self.speakers.len()
-    }
-
-    fn speaker_indices(&self) -> &[usize] {
-        &self.speaker_indices
     }
 
     fn is_convex_hull(&self) -> bool {

@@ -250,7 +250,6 @@ pub struct CustomGainCalculator {
     num_speakers_without_lfe: usize,
     layers: Vec<LayerInfo>,
     layerwise_panner: LayerwisePanner,
-    speaker_indices: Vec<usize>,
 }
 
 impl CustomGainCalculator {
@@ -321,15 +320,8 @@ impl CustomGainCalculator {
         let ref_layers =
             unique_elevations.iter().map(|&el| Degrees::new(el).unwrap()).collect::<Vec<_>>();
         let layerwise_panner = LayerwisePanner::new(ref_layers);
-        let speaker_indices = (0..speakers.len()).collect();
 
-        Ok(CustomGainCalculator {
-            speakers,
-            num_speakers_without_lfe,
-            layers,
-            layerwise_panner,
-            speaker_indices,
-        })
+        Ok(CustomGainCalculator { speakers, num_speakers_without_lfe, layers, layerwise_panner })
     }
 
     fn get_layer_max_min_elevation(&self, max: &mut f32, min: &mut f32) {
@@ -530,10 +522,6 @@ impl GainCalculator for CustomGainCalculator {
 
     fn gains_count(&self) -> usize {
         self.speakers.len()
-    }
-
-    fn speaker_indices(&self) -> &[usize] {
-        &self.speaker_indices
     }
 
     fn is_convex_hull(&self) -> bool {

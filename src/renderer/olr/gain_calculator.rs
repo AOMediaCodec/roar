@@ -39,9 +39,6 @@ pub trait GainCalculator: std::fmt::Debug + Send + Sync {
     /// Returns the number of output gains this calculator produces.
     fn gains_count(&self) -> usize;
 
-    /// Returns the indices of the speakers this calculator maps to.
-    fn speaker_indices(&self) -> &[usize];
-
     /// Returns whether this panner is a convex hull.
     fn is_convex_hull(&self) -> bool;
 }
@@ -70,11 +67,6 @@ impl GainCalculator for VogPanner {
 
     fn gains_count(&self) -> usize {
         1
-    }
-
-    fn speaker_indices(&self) -> &[usize] {
-        static INDICES: [usize; 1] = [0];
-        &INDICES
     }
 
     fn is_convex_hull(&self) -> bool {

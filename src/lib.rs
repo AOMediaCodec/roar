@@ -14,6 +14,8 @@
 //! for channel-based, scene-based (HOA), and object-based audio elements. It serves as a safe,
 //! high-performance Rust port of the reference C implementation.
 
+#![deny(dead_code)]
+
 // Core internal modules (hidden from public API)
 mod common;
 mod ffi_ext;

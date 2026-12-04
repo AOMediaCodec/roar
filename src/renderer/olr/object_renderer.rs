@@ -40,8 +40,6 @@ struct ObjectElement {
 /// to generate multi-channel loudspeaker signals.
 #[derive(Debug)]
 pub struct ObjectRenderer {
-    #[allow(dead_code)]
-    output_layout: OutputLayout,
     gain_calculator: Arc<dyn GainCalculator>,
     sample_rate: SampleRate,
     elements: Vec<ObjectElement>,
@@ -70,7 +68,6 @@ impl ObjectRenderer {
         let gain_calculator = Arc::new(CustomGainCalculator::new(output_layout)?);
         let output_channels = gain_calculator.gains_count();
         Ok(ObjectRenderer {
-            output_layout,
             gain_calculator,
             sample_rate,
             elements: Vec::new(),

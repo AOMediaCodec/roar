@@ -171,10 +171,6 @@ mod test {
             self.inner.gains_count()
         }
 
-        fn speaker_indices(&self) -> &[usize] {
-            self.inner.speaker_indices()
-        }
-
         fn is_convex_hull(&self) -> bool {
             self.inner.is_convex_hull()
         }

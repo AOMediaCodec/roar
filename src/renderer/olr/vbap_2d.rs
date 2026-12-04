@@ -88,7 +88,6 @@ pub struct VbapPanner2D {
     speakers: Vec<SpeakerNode>, // Polar coordinates (x=azimuth, y=elevation)
     regions: Vec<VbapRegion2D>,
     is_convex_hull: bool,
-    speaker_indices: Vec<usize>,
 }
 
 impl VbapPanner2D {
@@ -96,7 +95,6 @@ impl VbapPanner2D {
     pub fn new(speakers: Vec<SpeakerNode>) -> Self {
         let n = speakers.len();
         let mut regions: Vec<VbapRegion2D> = Vec::new();
-        let speaker_indices = (0..n).collect::<Vec<_>>();
 
         let is_convex_hull = if n > 0 {
             let mut min_azi = f32::MAX;
@@ -173,7 +171,7 @@ impl VbapPanner2D {
             }
         }
 
-        VbapPanner2D { speakers, regions, is_convex_hull, speaker_indices }
+        VbapPanner2D { speakers, regions, is_convex_hull }
     }
 
     /// Returns whether this panner forms a closed convex hull.
@@ -240,10 +238,6 @@ impl GainCalculator for VbapPanner2D {
 
     fn gains_count(&self) -> usize {
         self.speakers.len()
-    }
-
-    fn speaker_indices(&self) -> &[usize] {
-        &self.speaker_indices
     }
 
     fn is_convex_hull(&self) -> bool {

@@ -30,5 +30,4 @@ pub mod gain_calculator;
 pub mod interpret_object_metadata;
 pub mod object_renderer;
 pub mod processing_block;
-pub mod vbap;
 pub mod vbap_2d;
