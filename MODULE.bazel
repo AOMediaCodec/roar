@@ -25,12 +25,14 @@ crate.from_cargo(
     name = "crates",
     cargo_lock = "//:Cargo.lock",
     cargo_toml = "//:Cargo.toml",
+    # Tells rules_rs which platforms to generate bindings for.
     platform_triples = [
         "aarch64-apple-darwin",  # Apple Silicon MacOS
         "x86_64-apple-darwin",  # Apple Intel MacOS
         "aarch64-linux-android",  # Android 64-bit
         "armv7-linux-androideabi",  # Android ARMv7
         "x86_64-linux-android",  # Android x86-64 (Emulator)
+        "i686-linux-android",  # Android x86 (Emulator)
         "x86_64-pc-windows-msvc",  # Windows 64-bit
         "x86_64-unknown-linux-gnu",  # Linux
         "wasm32-unknown-unknown",  # WebAssembly
