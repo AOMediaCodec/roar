@@ -34,6 +34,8 @@ using ::testing::Pointwise;
 // Tolerable error level.
 const float kEpsilon = 2e-6;
 const uint32_t kSamplesPerChannel = 1024;
+constexpr uint32_t kTargetSamplesToRender = 24000;
+constexpr uint32_t kDefaultSamplesToRender = 5 * kSamplesPerChannel;
 
 // Simple struct to pair element and metadata.
 struct ElementWithMetadata {
@@ -65,10 +67,12 @@ std::vector<roar_metadata_t> GetHeadTrackingMetadata() {
   return metadata_list;
 }
 
-// Run the test with head rotations with a given config and elements.
+// Run the test with head rotations with a given config and elements until at
+// least `target_samples_to_render` samples have been rendered.
 void RunTest(roar_config_t config,
              const std::vector<ElementWithMetadata>& elements,
-             std::string_view error_message) {
+             std::string_view error_message,
+             uint32_t target_samples_to_render) {
   // Wrap the C pointers in unique_ptrs with custom deleters for automatic
   // memory management.
   using OarPtr = std::unique_ptr<roar_t, decltype(&oar_destroy)>;
@@ -150,10 +154,16 @@ void RunTest(roar_config_t config,
   ASSERT_EQ(oar_enable_head_tracking(oar.get(), true), 0) << error_message;
   ASSERT_EQ(roar_enable_head_tracking(roar.get(), true), 0) << error_message;
 
-  const auto head_metadata_list = GetHeadTrackingMetadata();
+  const std::vector<roar_metadata_t> head_metadata_list =
+      GetHeadTrackingMetadata();
 
-  for (size_t step = 0; step < head_metadata_list.size(); ++step) {
-    const auto& head_metadata = head_metadata_list[step];
+  // Render multiple steps to reach at least target_samples_to_render samples,
+  // cycling through the head-tracking rotation sequence.
+  for (uint32_t samples_rendered = 0, step = 0;
+       samples_rendered < target_samples_to_render;
+       samples_rendered += c_samples_per_channel, ++step) {
+    const roar_metadata_t& head_metadata =
+        head_metadata_list[step % head_metadata_list.size()];
 
     // Feed input audio before each render.
     for (size_t i = 0; i < elements.size(); ++i) {
@@ -181,7 +191,7 @@ void RunTest(roar_config_t config,
         << error_message << " at step " << step;
 
     EXPECT_THAT(c_output, Pointwise(FloatNear(kEpsilon), r_output))
-        << error_message;
+        << error_message << " at step " << step;
 
     // Zero output before next call.
     std::fill(c_output.begin(), c_output.end(), 0.0f);
@@ -213,7 +223,7 @@ std::vector<ElementWithMetadata> GetSelectionOfElements() {
     object_element_config.obc.num_objects = 1;
     std::vector<roar_polar_t> positions = {{45.0f, 0.0f, 1.0f}};
     roar_metadata_t metadata =
-        CreateObjectMetadata(positions, kSamplesPerChannel);
+        CreateObjectMetadata(positions, kTargetSamplesToRender);
     output.push_back({object_element_config, metadata});
   }
 
@@ -225,7 +235,7 @@ std::vector<ElementWithMetadata> GetSelectionOfElements() {
     std::vector<roar_cartesian_t> positions = {{0.0f, 0.0f, 1.0f},
                                                {0.0f, 1.0f, 0.0f}};
     roar_metadata_t metadata =
-        CreateObjectMetadata(positions, kSamplesPerChannel);
+        CreateObjectMetadata(positions, kTargetSamplesToRender);
     output.push_back({object_element_config, metadata});
   }
 
@@ -260,7 +270,7 @@ TEST(RoarEquivalence, RenderingToBinauralWithRenderingConfig) {
             absl::StrFormat("Element: %s, rendering mode: %d, profile: %d",
                             Describe(input.element_config), mode, profile);
 
-        RunTest(config, {input}, error_message);
+        RunTest(config, {input}, error_message, kTargetSamplesToRender);
       }
     }
   }
@@ -328,7 +338,7 @@ TEST(RoarEquivalence, RenderingMixedWorldAndHeadLockedElementsInSameGroup) {
                 {{channel_config, std::nullopt},
                  {object_config, object_metadata},
                  {scene_config, std::nullopt}},
-                error_message);
+                error_message, kDefaultSamplesToRender);
       }
     }
   }
