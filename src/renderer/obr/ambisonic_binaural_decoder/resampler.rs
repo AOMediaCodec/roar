@@ -99,7 +99,7 @@ impl Resampler {
         self.destination_frequency
     }
 
-    /// Resamples `input` and writes the results into `output`.
+    /// Resamples `input` and writes the results into `output` with zero heap allocations.
     ///
     /// # Arguments
     /// * `input` - Planar input audio buffer with `self.num_channels` channels.
@@ -111,92 +111,126 @@ impl Resampler {
         assert!(output.num_frames() >= self.get_next_output_length(input_length));
         assert!(output.num_frames() <= self.get_max_output_length(input_length));
         assert_eq!(output.num_channels(), self.num_channels);
-        output.clear();
 
         if self.up_rate == self.down_rate {
-            for c in 0..self.num_channels {
-                output.channel_mut(c).as_mut_slice().copy_from_slice(input.channel(c).as_slice());
+            for channel in 0..self.num_channels {
+                output.set_channel_enabled(channel, true);
+                output
+                    .channel_mut(channel)
+                    .as_mut_slice()
+                    .copy_from_slice(input.channel(channel).as_slice());
             }
             return;
         }
 
-        let mut input_sample = self.last_processed_sample;
-        let mut output_sample = 0;
+        let coeffs_per_phase = self.coeffs_per_phase;
+        assert!(coeffs_per_phase > 0);
+        let state_len = coeffs_per_phase - 1;
+        let up_rate = self.up_rate;
+        let down_rate = self.down_rate;
+        // Precompute `down_rate / up_rate` and `down_rate % up_rate` once so the inner sample loop
+        // advances phase with an addition and comparison instead of integer division per sample.
+        let step_quotient = down_rate / up_rate;
+        let step_remainder = down_rate % up_rate;
+        let init_input_sample = self.last_processed_sample;
+        let init_time_modulo = self.time_modulo_up_rate;
+        assert!(init_time_modulo < up_rate);
+
         let filter_coefficients = self.transposed_filter_coeffs.as_slice();
 
-        // TODO(b/525080422): Optimize by swapping loops to process channel-by-channel and using
-        // local accumulation to avoid calling channel_mut in the inner loop.
-        while input_sample < input_length {
-            let mut filter_index = self.time_modulo_up_rate * self.coeffs_per_phase;
-            let mut offset_input_index = if input_sample >= self.coeffs_per_phase.saturating_sub(1)
-            {
-                input_sample + 1 - self.coeffs_per_phase
+        let mut final_input_sample = init_input_sample;
+        let mut final_time_modulo = init_time_modulo;
+
+        // Process channel-by-channel with direct slice borrows and a local register accumulator
+        // preserving the exact left-to-right tap accumulation order for floating-point equivalence.
+        for channel in 0..self.num_channels {
+            output.set_channel_enabled(channel, true);
+            let input_ch = input.channel(channel);
+            let input_slice = input_ch.as_slice();
+            let mut state_ch = self.state.channel_mut(channel);
+            let state_slice = state_ch.as_mut_slice();
+            let mut output_ch = output.channel_mut(channel);
+            let output_slice = output_ch.as_mut_slice();
+
+            let mut input_sample = init_input_sample;
+            let mut time_modulo_up_rate = init_time_modulo;
+            let mut output_sample = 0;
+
+            // Leading boundary samples (`input_sample < state_len`) read oldest taps from
+            // `state_slice` followed by `input_slice[0..=input_sample]`.
+            while input_sample < input_length && input_sample < state_len {
+                let phase_start = time_modulo_up_rate * coeffs_per_phase;
+                let phase_coeffs =
+                    &filter_coefficients[phase_start..phase_start + coeffs_per_phase];
+                let state_taps = state_len - input_sample;
+                let mut acc = 0.0_f32;
+                for (&s, &c) in
+                    state_slice[input_sample..state_len].iter().zip(&phase_coeffs[..state_taps])
+                {
+                    acc += s * c;
+                }
+                for (&x, &c) in input_slice[..=input_sample].iter().zip(&phase_coeffs[state_taps..])
+                {
+                    acc += x * c;
+                }
+                output_slice[output_sample] = acc;
+                output_sample += 1;
+
+                input_sample += step_quotient;
+                time_modulo_up_rate += step_remainder;
+                if time_modulo_up_rate >= up_rate {
+                    time_modulo_up_rate -= up_rate;
+                    input_sample += 1;
+                }
+            }
+
+            // Steady-state samples (`input_sample >= state_len`) read a contiguous
+            // `coeffs_per_phase`-sample window directly from `input_slice`.
+            while input_sample < input_length {
+                let phase_start = time_modulo_up_rate * coeffs_per_phase;
+                let phase_coeffs =
+                    &filter_coefficients[phase_start..phase_start + coeffs_per_phase];
+                let win_start = input_sample - state_len;
+                let mut acc = 0.0_f32;
+                for (&x, &c) in input_slice[win_start..win_start + coeffs_per_phase]
+                    .iter()
+                    .zip(phase_coeffs.iter())
+                {
+                    acc += x * c;
+                }
+                output_slice[output_sample] = acc;
+                output_sample += 1;
+
+                input_sample += step_quotient;
+                time_modulo_up_rate += step_remainder;
+                if time_modulo_up_rate >= up_rate {
+                    time_modulo_up_rate -= up_rate;
+                    input_sample += 1;
+                }
+            }
+
+            // Zero any unused trailing frame (when `output` is sized to `get_max_output_length`
+            // rather than `get_next_output_length`) without double-zeroing computed samples.
+            output_slice[output_sample..].fill(0.0);
+
+            // Shift/update per-channel filter history while `input_slice` and `state_slice` remain
+            // cache-resident.
+            if input_length < state_len {
+                let keep_len = state_len - input_length;
+                state_slice.copy_within(input_length..state_len, 0);
+                state_slice[keep_len..state_len].copy_from_slice(&input_slice[..input_length]);
             } else {
-                0
-            };
-            let offset = -(input_sample as isize - self.coeffs_per_phase as isize + 1);
-
-            if offset > 0 {
-                let state_num_frames = (self.coeffs_per_phase - 1) as isize;
-                let mut state_index = (state_num_frames - offset) as usize;
-                while (state_index as isize) < state_num_frames {
-                    for channel in 0..self.num_channels {
-                        output.channel_mut(channel)[output_sample] +=
-                            self.state[channel][state_index] * filter_coefficients[filter_index];
-                    }
-                    state_index += 1;
-                    filter_index += 1;
-                }
+                let start_idx = input_length - state_len;
+                state_slice[..state_len].copy_from_slice(&input_slice[start_idx..input_length]);
             }
 
-            while offset_input_index <= input_sample {
-                for channel in 0..self.num_channels {
-                    output.channel_mut(channel)[output_sample] +=
-                        input[channel][offset_input_index] * filter_coefficients[filter_index];
-                }
-                offset_input_index += 1;
-                filter_index += 1;
-            }
-            output_sample += 1;
-
-            self.time_modulo_up_rate += self.down_rate;
-            input_sample += self.time_modulo_up_rate / self.up_rate;
-            self.time_modulo_up_rate %= self.up_rate;
+            final_input_sample = input_sample;
+            final_time_modulo = time_modulo_up_rate;
         }
-        assert!(input_sample >= input_length);
-        self.last_processed_sample = input_sample - input_length;
 
-        let samples_left_in_input = (self.coeffs_per_phase as isize - 1) - input_length as isize;
-        if samples_left_in_input > 0 {
-            let left_usize = samples_left_in_input as usize;
-            for channel in 0..self.num_channels {
-                let mut state_ch = self.state.channel_mut(channel);
-                let state_slice = state_ch.as_mut_slice();
-                let state_len = self.coeffs_per_phase - 1;
-                // TODO(b/525080422): Optimize by using copy_within to copy elements within the same
-                // slice.
-                for i in 0..left_usize {
-                    state_slice[i] = state_slice[state_len - left_usize + i];
-                }
-                let src = input.channel(channel);
-                let src_slice = src.as_slice();
-                state_slice[left_usize..(left_usize + input_length)]
-                    .copy_from_slice(&src_slice[..input_length]);
-            }
-        } else {
-            for channel in 0..self.num_channels {
-                assert!(self.coeffs_per_phase > 0);
-                let state_len = self.coeffs_per_phase - 1;
-                let src = input.channel(channel);
-                assert!(src.size() >= state_len);
-                let src_slice = src.as_slice();
-                let start_idx = src.size() - state_len;
-                let mut state_ch = self.state.channel_mut(channel);
-                let state_slice = state_ch.as_mut_slice();
-                state_slice[..state_len]
-                    .copy_from_slice(&src_slice[start_idx..(start_idx + state_len)]);
-            }
-        }
+        assert!(final_input_sample >= input_length);
+        self.last_processed_sample = final_input_sample - input_length;
+        self.time_modulo_up_rate = final_time_modulo;
     }
 
     /// Returns the maximum possible length of the resampled output block.
@@ -610,5 +644,187 @@ mod test {
     #[should_panic(expected = "Unsupported sample rate conversion")]
     fn new_panics_on_unsupported_sample_rate_ratio() {
         let _ = Resampler::new(44100, 44101, 1);
+    }
+
+    #[gtest]
+    fn multi_channel_chunked_process_matches_independent_mono_and_zeros_trailing_frame() {
+        let num_channels = 6;
+        let total_frames = 320;
+        let chunk_sizes = [8, 12, 100, 200];
+        let mut multi_input = AudioBuffer::new(num_channels, total_frames);
+        for ch in 0..num_channels {
+            let freq = 400.0 + (ch as f32) * 350.0;
+            let mono = generate_sine_wave(freq, 48000, total_frames);
+            multi_input.channel_mut(ch).as_mut_slice().copy_from_slice(mono.channel(0).as_slice());
+        }
+        let mut multi_chunks = Vec::with_capacity(chunk_sizes.len());
+        let mut mono_chunks: Vec<Vec<AudioBuffer>> = Vec::with_capacity(chunk_sizes.len());
+        let mut offset = 0;
+        for &chunk_len in &chunk_sizes {
+            let mut multi_chunk = AudioBuffer::new(num_channels, chunk_len);
+            let mut per_ch_chunks = Vec::with_capacity(num_channels);
+            for ch in 0..num_channels {
+                let slice = &multi_input.channel(ch).as_slice()[offset..offset + chunk_len];
+                multi_chunk.channel_mut(ch).as_mut_slice().copy_from_slice(slice);
+                let mut mono_chunk = AudioBuffer::new(NUM_MONO_CHANNELS, chunk_len);
+                mono_chunk.channel_mut(0).as_mut_slice().copy_from_slice(slice);
+                per_ch_chunks.push(mono_chunk);
+            }
+            multi_chunks.push(multi_chunk);
+            mono_chunks.push(per_ch_chunks);
+            offset += chunk_len;
+        }
+        let mut multi = Resampler::new(48000, 44100, num_channels);
+        let mut mono_resamplers: Vec<Resampler> =
+            (0..num_channels).map(|_| Resampler::new(48000, 44100, NUM_MONO_CHANNELS)).collect();
+        let mut multi_outs = Vec::with_capacity(chunk_sizes.len());
+        let mut mono_outs: Vec<Vec<AudioBuffer>> = Vec::with_capacity(chunk_sizes.len());
+        let mut next_lens = Vec::with_capacity(chunk_sizes.len());
+
+        for (chunk_idx, &chunk_len) in chunk_sizes.iter().enumerate() {
+            let next_len = multi.get_next_output_length(chunk_len);
+            let max_len = multi.get_max_output_length(chunk_len);
+            // Size outputs to `max_len` with sentinels so any trailing frame must be zeroed.
+            let mut multi_out = AudioBuffer::new(num_channels, max_len);
+            multi_out.fill(99.0);
+            multi.process(&multi_chunks[chunk_idx], &mut multi_out);
+
+            let mut per_ch_outs = Vec::with_capacity(num_channels);
+            for (ch, mono_r) in mono_resamplers.iter_mut().enumerate() {
+                let mut mono_out = AudioBuffer::new(NUM_MONO_CHANNELS, max_len);
+                mono_out.fill(-77.0);
+                mono_r.process(&mono_chunks[chunk_idx][ch], &mut mono_out);
+                per_ch_outs.push(mono_out);
+            }
+            next_lens.push(next_len);
+            multi_outs.push(multi_out);
+            mono_outs.push(per_ch_outs);
+        }
+
+        for chunk_idx in 0..chunk_sizes.len() {
+            let next_len = next_lens[chunk_idx];
+            for ch in 0..num_channels {
+                expect_that!(
+                    multi_outs[chunk_idx].channel(ch).as_slice(),
+                    eq(mono_outs[chunk_idx][ch].channel(0).as_slice())
+                );
+                for &trailing in &multi_outs[chunk_idx].channel(ch).as_slice()[next_len..] {
+                    expect_that!(trailing, eq(0.0));
+                }
+            }
+        }
+    }
+
+    #[gtest]
+    fn process_handles_zero_length_input_without_corrupting_state_and_zeros_trailing_frame() {
+        let num_channels = 2;
+        let first_len = 64;
+        let second_len = 96;
+        let mut first_chunk = AudioBuffer::new(num_channels, first_len);
+        let mut second_chunk = AudioBuffer::new(num_channels, second_len);
+        for ch in 0..num_channels {
+            let sine =
+                generate_sine_wave(500.0 + (ch as f32) * 300.0, 48000, first_len + second_len);
+            first_chunk
+                .channel_mut(ch)
+                .as_mut_slice()
+                .copy_from_slice(&sine.channel(0).as_slice()[..first_len]);
+            second_chunk
+                .channel_mut(ch)
+                .as_mut_slice()
+                .copy_from_slice(&sine.channel(0).as_slice()[first_len..]);
+        }
+        let empty_input = AudioBuffer::new(num_channels, 0);
+        let mut resampler = Resampler::new(48000, 44100, num_channels);
+        let mut reference = Resampler::new(48000, 44100, num_channels);
+        let mut first_out =
+            AudioBuffer::new(num_channels, resampler.get_next_output_length(first_len));
+        let mut ref_first_out =
+            AudioBuffer::new(num_channels, reference.get_next_output_length(first_len));
+        let empty_next_len = resampler.get_next_output_length(0);
+        let empty_max_len = resampler.get_max_output_length(0);
+        let mut empty_exact_out = AudioBuffer::new(num_channels, empty_next_len);
+        let mut empty_max_out = AudioBuffer::new(num_channels, empty_max_len);
+        empty_max_out.fill(42.0);
+        let mut second_out = AudioBuffer::new(num_channels, 0);
+        let mut ref_second_out = AudioBuffer::new(num_channels, 0);
+
+        resampler.process(&first_chunk, &mut first_out);
+        resampler.process(&empty_input, &mut empty_exact_out);
+        resampler.process(&empty_input, &mut empty_max_out);
+        second_out.resize(num_channels, resampler.get_next_output_length(second_len));
+        resampler.process(&second_chunk, &mut second_out);
+
+        reference.process(&first_chunk, &mut ref_first_out);
+        ref_second_out.resize(num_channels, reference.get_next_output_length(second_len));
+        reference.process(&second_chunk, &mut ref_second_out);
+
+        expect_that!(empty_next_len, eq(0));
+        expect_that!(empty_max_len, eq(1));
+        for ch in 0..num_channels {
+            expect_that!(empty_max_out.channel(ch).as_slice(), eq(&[0.0][..]));
+            expect_that!(
+                first_out.channel(ch).as_slice(),
+                eq(ref_first_out.channel(ch).as_slice())
+            );
+            expect_that!(
+                second_out.channel(ch).as_slice(),
+                eq(ref_second_out.channel(ch).as_slice())
+            );
+        }
+    }
+
+    #[gtest]
+    fn process_enables_pre_disabled_output_channels_and_zeros_trailing_frame() {
+        let num_channels = 3;
+        // 160 frames at 48000 -> 44100 produces exactly 147 samples with a max length of 148,
+        // guaranteeing one trailing unused frame on the initial call.
+        let input_len = 160;
+        let mut input = AudioBuffer::new(num_channels, input_len);
+        for ch in 0..num_channels {
+            let sine = generate_sine_wave(300.0 + (ch as f32) * 250.0, 48000, input_len);
+            input.channel_mut(ch).as_mut_slice().copy_from_slice(sine.channel(0).as_slice());
+        }
+        let mut resampler = Resampler::new(48000, 44100, num_channels);
+        let mut reference = Resampler::new(48000, 44100, num_channels);
+        let next_len = resampler.get_next_output_length(input_len);
+        let max_len = resampler.get_max_output_length(input_len);
+        let mut output = AudioBuffer::new(num_channels, max_len);
+        output.fill(88.0);
+        output.set_channel_enabled(0, false);
+        output.set_channel_enabled(2, false);
+        let mut expected = AudioBuffer::new(num_channels, max_len);
+        expected.fill(-55.0);
+
+        resampler.process(&input, &mut output);
+        reference.process(&input, &mut expected);
+
+        expect_that!(next_len, eq(147));
+        expect_that!(max_len, eq(148));
+        for ch in 0..num_channels {
+            expect_true!(output.is_channel_enabled(ch));
+            expect_that!(output.channel(ch).as_slice(), eq(expected.channel(ch).as_slice()));
+            expect_that!(output.channel(ch).as_slice()[next_len], eq(0.0));
+        }
+    }
+
+    #[gtest]
+    fn identity_process_enables_pre_disabled_output_channels() {
+        let num_channels = 2;
+        let input_len = 32;
+        let mut input = AudioBuffer::new(num_channels, input_len);
+        input.copy_from_2d(&[vec![0.25; input_len], vec![-0.75; input_len]]);
+        let mut resampler = Resampler::new(48000, 48000, num_channels);
+        let mut output = AudioBuffer::new(num_channels, input_len);
+        output.fill(99.0);
+        output.set_channel_enabled(0, false);
+        output.set_channel_enabled(1, false);
+
+        resampler.process(&input, &mut output);
+
+        for ch in 0..num_channels {
+            expect_true!(output.is_channel_enabled(ch));
+            expect_that!(output.channel(ch).as_slice(), eq(input.channel(ch).as_slice()));
+        }
     }
 }
