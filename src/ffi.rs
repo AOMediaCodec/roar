@@ -15,6 +15,13 @@
 //! delegates to pure-safe functions, and converts `Result` back to C-style error codes.
 //! Fallible functions wrap their execution inside `std::panic::catch_unwind`, while infallible
 //! getters return directly after null-pointer validation.
+//!
+//! # Handle Representation Invariant
+//!
+//! Every live, non-null `*mut roar_t` returned by `roar_create` (and not yet passed to
+//! `roar_destroy`) was produced by `Box::into_raw(Box::new(FfiWrapper { .. }))` and therefore
+//! points to a single live, properly aligned, initialized `FfiWrapper` allocation valid for reads
+//! and writes of `size_of::<FfiWrapper>()` bytes.
 
 use crate::c_types::{
     roar_audio_block_t, roar_audio_element_config_t, roar_config_t, roar_metadata_t,
@@ -26,13 +33,28 @@ use crate::common::definitions::{
 };
 use std::os::raw::c_int;
 
-/// Converts a `roar_audio_block_t` into a validated `PlanarBufferMut`.
+/// Converts a `roar_audio_block_t` into a validated, zero-initialized `PlanarBufferMut`.
+///
+/// Zero-writes `output_block.data` before forming `&mut [f32]` so C callers may pass
+/// uninitialized output buffers without triggering Rust undefined behavior; `roar_render` then
+/// delegates to `RoarRenderer::render_into_zeroed` to avoid a second zeroing pass.
 ///
 /// # Safety
-/// `output_block.data` must be non-null and the caller must guarantee that it is properly aligned,
-/// exclusively accessed for `'a`, and points to an allocated buffer of at least
-/// `(output_block.channels as usize) * samples.value()` `f32` elements (which may be
-/// uninitialized on entry).
+/// When `output_block.data` is non-null and properly aligned for `f32`,
+/// `output_block.channels` is in `1..=MAX_OUTPUT_CHANNEL_COUNT`, and
+/// `(output_block.channels as usize) * (samples.value() as usize) * size_of::<f32>() <=
+/// isize::MAX`, the caller must guarantee that:
+/// - `output_block.data` points within a single live allocation (without address-space wraparound)
+///   valid for reads and writes of at least
+///   `(output_block.channels as usize) * (samples.value() as usize)` consecutive `f32` elements
+///   (which may be uninitialized on entry), and that allocation remains live for the entire
+///   lifetime `'a`.
+/// - That memory region is disjoint from `output_block` and `slices_array` and is not accessed
+///   through any other pointer or reference for the entire lifetime `'a`.
+///
+/// If these preconditions hold and this function returns `Ok(_)`, all
+/// `(output_block.channels as usize) * (samples.value() as usize)` `f32` elements starting at
+/// `output_block.data` have been initialized to `0.0f32`.
 unsafe fn block_to_planar_buffer_mut<'a, 'b>(
     output_block: &'a mut roar_audio_block_t,
     slices_array: &'b mut [&'a mut [f32]; MAX_OUTPUT_CHANNEL_COUNT],
@@ -52,13 +74,26 @@ unsafe fn block_to_planar_buffer_mut<'a, 'b>(
         .checked_mul(samples_usize)
         .filter(|&total| total <= isize::MAX as usize / std::mem::size_of::<f32>())
         .ok_or(OarError::InvalidParameter)?;
-    // SAFETY: `output_block.data` is verified non-null above, and the caller guarantees exclusive
-    // access for `'a` to at least `total_samples` aligned `f32` elements. Zero-writing initializes
-    // all elements to `0.0f32` prior to forming `&mut [f32]` in case they were uninitialized.
-    let full_slice = unsafe {
-        std::ptr::write_bytes(output_block.data, 0, total_samples);
-        std::slice::from_raw_parts_mut(output_block.data, total_samples)
-    };
+    // SAFETY:
+    // - `output_block.data` was verified non-null and aligned for `f32`, `out_channels` is in
+    //   `1..=MAX_OUTPUT_CHANNEL_COUNT`, and `total_samples * size_of::<f32>() <= isize::MAX`.
+    // - By this function's `# Safety` precondition, `output_block.data` points within a single
+    //   live allocation (without address-space wraparound) valid for writes of `total_samples`
+    //   consecutive `f32` elements, disjoint from `output_block` and `slices_array`, and not
+    //   accessed through any other pointer or reference for `'a`.
+    // - Postcondition: all `total_samples * size_of::<f32>()` bytes are initialized to `0u8`,
+    //   which is the valid IEEE-754 bit pattern for `+0.0f32`.
+    unsafe { std::ptr::write_bytes(output_block.data, 0, total_samples) };
+    // SAFETY:
+    // - `output_block.data` is non-null and aligned for `f32`, and
+    //   `total_samples * size_of::<f32>() <= isize::MAX`.
+    // - By `# Safety`, `output_block.data` points within a single live allocation (without
+    //   address-space wraparound) valid for reads and writes of `total_samples` consecutive `f32`
+    //   elements that remains live and unaliased (disjoint from `output_block` and `slices_array`
+    //   and not accessed through any other pointer or reference) for the entire lifetime `'a`.
+    // - By the `write_bytes` postcondition immediately above, all `total_samples` elements are
+    //   initialized valid `f32` values (`0.0f32`).
+    let full_slice = unsafe { std::slice::from_raw_parts_mut(output_block.data, total_samples) };
     for (slot, chunk) in slices_array.iter_mut().zip(full_slice.chunks_exact_mut(samples_usize)) {
         *slot = chunk;
     }
@@ -579,20 +614,41 @@ pub unsafe extern "C" fn roar_update_metadata(
 /// # Safety
 ///
 /// The caller must guarantee that:
-/// - `roar` points to a valid, initialized ROAR object.
-/// - `output` points to a valid `roar_audio_block_t` with correct `channels` and
-///   `samples_per_channel` and allocated planar float memory.
+/// - `roar` is either null or points to a live, initialized ROAR object created by `roar_create`
+///   and not yet destroyed, with exclusive access (no concurrent access and disjoint from `output`
+///   and `(*output).data`) for the duration of this call.
+/// - `output` is either null, misaligned for `roar_audio_block_t`, or points to a live,
+///   initialized `roar_audio_block_t` valid for reads and writes with exclusive access (no
+///   concurrent access and disjoint from `roar` and `(*output).data`) for the duration of this
+///   call.
+/// - When `roar`, `output`, and `(*output).data` are non-null, `output` is aligned for
+///   `roar_audio_block_t`, `(*output).data` is aligned for `f32`,
+///   `(*output).channels == roar_get_number_of_output_channels(roar)`, and
+///   `(*output).samples_per_channel >= roar_get_samples_per_channel(roar)`, `(*output).data`
+///   points within a single live allocation (without address-space wraparound) valid for exclusive
+///   reads and writes of at least `channels * roar_get_samples_per_channel(roar)` consecutive
+///   `f32` elements (which may be uninitialized on entry), disjoint from `roar` and `output`, and
+///   remaining live and unaccessed through any other pointer or reference for the duration of this
+///   call.
+///
+/// If these preconditions hold and this function returns `ROAR_STATUS_OK`, all
+/// `roar_get_number_of_output_channels(roar) * roar_get_samples_per_channel(roar)` `f32` elements
+/// starting at `(*output).data` are initialized with the rendered planar samples.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roar_render(roar: *mut roar_t, output: *mut roar_audio_block_t) -> c_int {
     std::panic::catch_unwind(|| {
-        if roar.is_null() || output.is_null() {
+        if roar.is_null() || output.is_null() || !output.is_aligned() {
             return OarError::InvalidParameter.into();
         }
-        // SAFETY: The caller guarantees `roar` points to a valid FfiWrapper.
-        let wrapper = unsafe { &mut *(roar as *mut FfiWrapper) };
+        // SAFETY: `roar` was checked non-null above. By `# Safety` and the module Handle
+        // Representation Invariant, it points to a live, properly aligned, initialized
+        // `FfiWrapper` valid for reads and writes with exclusive access (disjoint from `output`
+        // and `(*output).data`) for the duration of this call.
+        let wrapper = unsafe { &mut *roar.cast::<FfiWrapper>() };
 
-        // SAFETY: We checked that `output` is not null. The caller guarantees that `output`
-        // points to a valid `roar_audio_block_t` structure.
+        // SAFETY: `output` was checked non-null and aligned above. By `# Safety`, it points to a
+        // live, initialized `roar_audio_block_t` valid for reads and writes with exclusive access
+        // (disjoint from `roar` and `(*output).data`) for the duration of this call.
         let output_block = unsafe { &mut *output };
         let expected_samples = wrapper.renderer.config().samples_per_channel().value();
         let expected_channels = wrapper.renderer.config().output_layout().channels().get() as u32;
@@ -602,7 +658,6 @@ pub unsafe extern "C" fn roar_render(roar: *mut roar_t, output: *mut roar_audio_
         {
             return OarError::InvalidParameter.into();
         }
-        output_block.samples_per_channel = expected_samples;
 
         // TODO(b/525080422): Could we simplify the preparation of memory for rendering (i.e. the
         // creation of PlanarBufferRef), maybe by changing the way we store inside `wrapper.inputs`?
@@ -633,8 +688,14 @@ pub unsafe extern "C" fn roar_render(roar: *mut roar_t, output: *mut roar_audio_
 
         let mut slices_array: [&mut [f32]; MAX_OUTPUT_CHANNEL_COUNT] =
             std::array::from_fn(|_| &mut [] as &mut [f32]);
-        // SAFETY: If non-null, the caller guarantees `output_block.data` points to aligned,
-        // exclusively accessed storage for at least `output_block.channels * samples` floats.
+        // SAFETY: `output_block.data` was verified non-null and `output_block.channels ==
+        // expected_channels` and `output_block.samples_per_channel >= expected_samples` were
+        // validated above. By `# Safety`, when `output_block.data` is aligned for `f32`, it points
+        // within a single live allocation (without address-space wraparound) valid for exclusive
+        // reads and writes of at least `expected_channels * expected_samples` consecutive `f32`
+        // elements (possibly uninitialized on entry), disjoint from `roar`, `output_block`, and
+        // local `slices_array`, and remaining live and unaccessed through any other pointer for
+        // the lifetime of `out_buf` (which ends before `roar_render` returns).
         let mut out_buf = match unsafe {
             block_to_planar_buffer_mut(
                 output_block,
@@ -646,7 +707,7 @@ pub unsafe extern "C" fn roar_render(roar: *mut roar_t, output: *mut roar_audio_
             Err(e) => return e.into(),
         };
 
-        let render_result = wrapper.renderer.render(&input_refs, &mut out_buf);
+        let render_result = wrapper.renderer.render_into_zeroed(&input_refs, &mut out_buf);
         drop(input_refs);
         drop(element_slices);
         wrapper.inputs.clear();
@@ -775,14 +836,20 @@ pub unsafe extern "C" fn roar_enable_limiter(roar: *mut roar_t, enable: c_int) -
 /// # Safety
 ///
 /// The caller must guarantee that:
-/// - `roar` is either null or points to a valid, initialized ROAR object created by `roar_create`.
-/// - `output` is either null or points to a valid, initialized `roar_audio_block_t` (`output.data`
-///   may also be null).
-/// - If `roar`, `output`, and `output.data` are non-null and the limiter is enabled with non-zero
-///   delay (`roar_get_limiter_delay(roar) > 0`), `output.data` points to an allocated, properly
-///   aligned (`f32`), and exclusively accessed buffer of at least `output.channels as usize *
-///   roar_get_limiter_delay(roar) as usize` floats (note that `output.samples_per_channel` is
-///   ignored on entry).
+/// - `roar` is either null or points to a live, initialized ROAR object created by `roar_create`
+///   and not yet destroyed, with exclusive access (disjoint from `output` and `(*output).data`)
+///   for the duration of this call.
+/// - `output` is either null or points to a properly aligned, live, initialized
+///   `roar_audio_block_t` valid for reads and writes with exclusive access (disjoint from `roar`
+///   and `(*output).data`) for the duration of this call (`output.data` may also be null).
+/// - If `roar`, `output`, and `output.data` are non-null, `output.data` is aligned for `f32`,
+///   `output.channels == roar_get_number_of_output_channels(roar)`, and the limiter is enabled
+///   with non-zero delay (`roar_get_limiter_delay(roar) > 0`), `output.data` points within a
+///   single live allocation (without address-space wraparound) valid for exclusive reads and
+///   writes of at least `output.channels as usize * roar_get_limiter_delay(roar) as usize`
+///   consecutive `f32` elements (which may be uninitialized on entry; `output.samples_per_channel`
+///   is ignored on entry), disjoint from `roar` and `output`, and remaining live and unaccessed
+///   through any other pointer or reference for the duration of this call.
 /// - Neither `roar` nor `output` (nor its `data` buffer) is accessed or modified concurrently by
 ///   any other thread for the duration of this call.
 #[unsafe(no_mangle)]
@@ -820,10 +887,14 @@ pub unsafe extern "C" fn roar_flush(roar: *mut roar_t, output: *mut roar_audio_b
 
         let mut slices_array: [&mut [f32]; MAX_OUTPUT_CHANNEL_COUNT] =
             std::array::from_fn(|_| &mut [] as &mut [f32]);
-        // SAFETY: `output_block.data` was checked non-null above, and the limiter is enabled with
-        // `delay > 0`. The caller guarantees `output_block.data` points to an allocated, aligned
-        // (`f32`), exclusively accessed buffer of at least `output_block.channels as usize * delay`
-        // floats for the duration of this call.
+        // SAFETY: `output_block.data` was checked non-null, `output_block.channels == out_channels
+        // <= MAX_OUTPUT_CHANNEL_COUNT`, and the limiter is enabled with `delay > 0`. By `# Safety`,
+        // when `output_block.data` is aligned for `f32`, it points within a single live allocation
+        // (without address-space wraparound) valid for exclusive reads and writes of at least
+        // `output_block.channels as usize * delay` consecutive `f32` elements, disjoint from
+        // `roar`, `output_block`, and local `slices_array`, and remaining live and unaccessed
+        // through any other pointer for the lifetime of `out_buf` (which ends before `roar_flush`
+        // returns).
         let mut out_buf = match unsafe {
             block_to_planar_buffer_mut(output_block, &mut slices_array, delay_samples)
         } {
@@ -1034,4 +1105,119 @@ pub unsafe extern "C" fn roar_get_number_of_audio_elements(roar: *const roar_t) 
     // concurrent mutation for the duration of this call.
     let wrapper = unsafe { &*roar.cast::<FfiWrapper>() };
     wrapper.renderer.number_of_audio_elements() as u32
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::c_types::{
+        roar_audio_element_config_union_t, roar_audio_element_rendering_config_t,
+        roar_audio_element_type_t, roar_binaural_filter_profile_t, roar_channel_based_config_t,
+        roar_downmix_info_t, roar_headphones_rendering_mode_t, roar_layout_t, roar_parameter_set_t,
+    };
+    use googletest::prelude::*;
+
+    /// RAII guard for an owned `roar_t` handle in unit tests so assertions never leak memory.
+    struct OwnedRoar {
+        // Safety invariant: `ptr` is non-null, was returned by `roar_create`, is uniquely owned by
+        // this `OwnedRoar` instance, and has not yet been passed to `roar_destroy`.
+        ptr: *mut roar_t,
+    }
+
+    impl OwnedRoar {
+        fn create(config: &roar_config_t) -> Result<Self> {
+            // SAFETY: `config` is a Rust `&roar_config_t` reference, so it is non-null, properly
+            // aligned, points to an initialized `roar_config_t`, and remains readable and
+            // unmutated for the duration of `roar_create`.
+            let ptr = unsafe { roar_create(config) };
+            verify_false!(ptr.is_null())?;
+            Ok(Self { ptr })
+        }
+
+        fn ptr(&self) -> *mut roar_t {
+            self.ptr
+        }
+    }
+
+    impl Drop for OwnedRoar {
+        fn drop(&mut self) {
+            // SAFETY: By `OwnedRoar`'s safety invariant, `self.ptr` was returned by `roar_create`,
+            // is uniquely owned, and has not been destroyed yet. `Drop::drop` takes `&mut self`,
+            // guaranteeing exclusive (non-concurrent) access while `roar_destroy` runs once.
+            unsafe { roar_destroy(self.ptr) };
+        }
+    }
+
+    fn create_channel_element_config(layout: roar_layout_t) -> roar_audio_element_config_t {
+        roar_audio_element_config_t {
+            r#type: roar_audio_element_type_t::ck_roar_channel_based as i32,
+            config: roar_audio_element_config_union_t {
+                cbc: roar_channel_based_config_t { layout: layout as i32 },
+            },
+            parameters: roar_parameter_set_t {
+                flags: 0,
+                downmix_info: roar_downmix_info_t { mode: 0, weight_index: 0 },
+                element_rendering_config: roar_audio_element_rendering_config_t {
+                    headphones_rendering_mode:
+                        roar_headphones_rendering_mode_t::ck_roar_world_locked_restricted as u32,
+                    binaural_filter_profile: roar_binaural_filter_profile_t::ck_roar_ambient as u32,
+                },
+            },
+        }
+    }
+
+    #[gtest]
+    fn roar_render_with_uninitialized_output_buffer_writes_expected_samples() -> Result<()> {
+        let config = roar_config_t {
+            target_layout: roar_layout_t::ck_roar_layout_stereo as i32,
+            samples_per_channel: 4,
+            sampling_rate: 48000,
+        };
+        let roar = OwnedRoar::create(&config)?;
+        // SAFETY: By `OwnedRoar`'s safety invariant, `roar.ptr()` points to a live, initialized
+        // `roar_t` created by `roar_create` and exclusively owned by this test for this call.
+        let gid = unsafe { roar_add_audio_group(roar.ptr()) };
+        verify_that!(gid, ge(0))?;
+        let element_cfg = create_channel_element_config(roar_layout_t::ck_roar_layout_stereo);
+        // SAFETY: `roar.ptr()` satisfies `OwnedRoar`'s invariant with exclusive access;
+        // `&element_cfg` is a reference to a fully initialized stack `roar_audio_element_config_t`
+        // (readable and aligned for this call).
+        let add_res = unsafe { roar_add_audio_element(roar.ptr(), gid as u32, 1, &element_cfg) };
+        verify_that!(add_res, eq(ROAR_STATUS_OK))?;
+        let mut input_samples = [0.25f32, 0.5, -0.25, -0.5, 0.125, -0.125, 0.75, -0.75];
+        let mut input_block = roar_audio_block_t {
+            data: input_samples.as_mut_ptr(),
+            channels: 2,
+            samples_per_channel: 4,
+        };
+        // SAFETY: `roar.ptr()` satisfies `OwnedRoar`'s invariant with exclusive access;
+        // `&mut input_block` is aligned, initialized, and disjoint from `roar.ptr()`;
+        // `input_block.data` points to `input_samples`, a single live, `f32`-aligned array of
+        // `2 * 4 = 8` initialized `f32` elements readable and unmutated for this call.
+        let update_res = unsafe { roar_update_audio_element_data(roar.ptr(), 1, &mut input_block) };
+        verify_that!(update_res, eq(ROAR_STATUS_OK))?;
+        let mut uninit_output = std::mem::MaybeUninit::<[f32; 8]>::uninit();
+        let mut output_block = roar_audio_block_t {
+            data: uninit_output.as_mut_ptr().cast::<f32>(),
+            channels: 2,
+            // Pass a larger capacity than `config.samples_per_channel` to verify clamping.
+            samples_per_channel: 8,
+        };
+
+        // SAFETY: `roar.ptr()` satisfies `OwnedRoar`'s invariant with exclusive access;
+        // `&mut output_block` is aligned, initialized, and valid for exclusive reads and writes;
+        // `output_block.data` points to `uninit_output`, a single live, `f32`-aligned stack
+        // allocation valid for exclusive reads and writes of `2 * 4 = 8` `f32` elements
+        // (`channels * roar_get_samples_per_channel(roar)`); `roar.ptr()`, `output_block`, and
+        // `uninit_output` are mutually disjoint and remain live for the duration of this call.
+        let render_res = unsafe { roar_render(roar.ptr(), &mut output_block) };
+
+        verify_that!(render_res, eq(ROAR_STATUS_OK))?;
+        // SAFETY: Verified `render_res == ROAR_STATUS_OK` above; by `roar_render`'s `# Safety`
+        // postcondition, all `2 * 4 = 8` `f32` elements of `uninit_output` are now initialized.
+        let rendered = unsafe { uninit_output.assume_init() };
+        expect_that!(output_block.samples_per_channel, eq(4));
+        expect_that!(rendered, eq([0.25f32, 0.5, -0.25, -0.5, 0.125, -0.125, 0.75, -0.75]));
+        Ok(())
+    }
 }

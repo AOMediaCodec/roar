@@ -47,6 +47,13 @@ pub(crate) struct ActiveRenderer {
     pub(crate) renderer: Box<dyn AudioRenderer>,
 }
 
+/// Controls whether `RoarRenderer::render_impl` zero-fills `output` before accumulating groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputInit {
+    ZeroFill,
+    AlreadyZeroed,
+}
+
 /// Central rendering orchestrator for ROAR.
 ///
 /// Manages the lifecycle of audio elements and groups, coordinates
@@ -513,6 +520,30 @@ impl RoarRenderer {
         inputs: &[(u32, PlanarBufferRef<'_, '_>)],
         output: &mut PlanarBufferMut<'_, '_>,
     ) -> Result<(), OarError> {
+        self.render_impl(inputs, output, OutputInit::ZeroFill)
+    }
+
+    /// Processes planar input channels into a caller-zeroed `output` buffer without performing
+    /// an extra `output.fill(0.0)` pass.
+    ///
+    /// # Arguments
+    /// * `inputs` - Slice of `(element_id, PlanarBufferRef)` pairs covering all active elements.
+    /// * `output` - Pre-zeroed planar output buffer matching the renderer's channel count and
+    ///   block size.
+    pub(crate) fn render_into_zeroed(
+        &mut self,
+        inputs: &[(u32, PlanarBufferRef<'_, '_>)],
+        output: &mut PlanarBufferMut<'_, '_>,
+    ) -> Result<(), OarError> {
+        self.render_impl(inputs, output, OutputInit::AlreadyZeroed)
+    }
+
+    fn render_impl(
+        &mut self,
+        inputs: &[(u32, PlanarBufferRef<'_, '_>)],
+        output: &mut PlanarBufferMut<'_, '_>,
+        output_init: OutputInit,
+    ) -> Result<(), OarError> {
         self.status = Status::Rendering;
 
         let samples = self.config.samples_per_channel().value() as usize;
@@ -540,7 +571,9 @@ impl RoarRenderer {
             }
         }
 
-        output.fill(0.0);
+        if output_init == OutputInit::ZeroFill {
+            output.fill(0.0);
+        }
 
         let active_elements = &self.active_elements;
         let element_to_group = &self.element_to_group;
@@ -885,5 +918,65 @@ mod test {
 
         expect_that!(result, ok(eq(())));
         expect_true!(renderer.element_gains.is_empty());
+    }
+
+    #[gtest]
+    fn render_into_zeroed_writes_expected_passthrough_samples_on_zeroed_buffer() {
+        let samples = Samples::new(4).unwrap();
+        let config =
+            Config::new(OutputLayout::Stereo, samples, SampleRate::new(48000).unwrap()).unwrap();
+        let mut renderer = RoarRenderer::create(&config).unwrap();
+        let group_id = renderer.add_audio_group().unwrap();
+        let element_cfg = AudioElementConfig::ChannelBased(ChannelBasedConfig {
+            layout: InputLayout::Stereo,
+            downmix_info: None,
+            rendering_config: None,
+        });
+        renderer.add_element(group_id, 1, &element_cfg).unwrap();
+        let in_l = [0.25f32, 0.5, -0.25, -0.5];
+        let in_r = [0.125f32, -0.125, 0.75, -0.75];
+        let in_slices = [in_l.as_slice(), in_r.as_slice()];
+        let input_ref = PlanarBufferRef::new(&in_slices, 2, samples).unwrap();
+        let mut out_l = [0.0f32; 4];
+        let mut out_r = [0.0f32; 4];
+        let mut out_slices = [out_l.as_mut_slice(), out_r.as_mut_slice()];
+        let mut output = PlanarBufferMut::new(&mut out_slices, 2, samples).unwrap();
+
+        let result = renderer.render_into_zeroed(&[(1, input_ref)], &mut output);
+
+        expect_that!(result, ok(eq(())));
+        expect_that!(out_l, eq([0.25f32, 0.5, -0.25, -0.5]));
+        expect_that!(out_r, eq([0.125f32, -0.125, 0.75, -0.75]));
+    }
+
+    #[gtest]
+    fn render_into_zeroed_skips_output_fill_and_accumulates_onto_existing_samples() {
+        let samples = Samples::new(4).unwrap();
+        let config =
+            Config::new(OutputLayout::Stereo, samples, SampleRate::new(48000).unwrap()).unwrap();
+        let mut renderer = RoarRenderer::create(&config).unwrap();
+        let group_id = renderer.add_audio_group().unwrap();
+        let element_cfg = AudioElementConfig::ChannelBased(ChannelBasedConfig {
+            layout: InputLayout::Stereo,
+            downmix_info: None,
+            rendering_config: None,
+        });
+        renderer.add_element(group_id, 1, &element_cfg).unwrap();
+        let in_l = [0.25f32, 0.5, -0.25, -0.5];
+        let in_r = [0.125f32, -0.125, 0.75, -0.75];
+        let in_slices = [in_l.as_slice(), in_r.as_slice()];
+        let input_ref = PlanarBufferRef::new(&in_slices, 2, samples).unwrap();
+        let mut out_l = [1.0f32; 4];
+        let mut out_r = [-1.0f32; 4];
+        let mut out_slices = [out_l.as_mut_slice(), out_r.as_mut_slice()];
+        let mut output = PlanarBufferMut::new(&mut out_slices, 2, samples).unwrap();
+
+        let result = renderer.render_into_zeroed(&[(1, input_ref)], &mut output);
+
+        expect_that!(result, ok(eq(())));
+        // 1.0 + [0.25, 0.5, -0.25, -0.5] and -1.0 + [0.125, -0.125, 0.75, -0.75] confirm
+        // `output.fill(0.0)` was skipped.
+        expect_that!(out_l, eq([1.25f32, 1.5, 0.75, 0.5]));
+        expect_that!(out_r, eq([-0.875f32, -1.125, -0.25, -1.75]));
     }
 }
