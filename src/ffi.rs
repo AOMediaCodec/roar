@@ -13,7 +13,8 @@
 //! All `#[unsafe(no_mangle)] extern "C"` functions live here and nowhere else.
 //! Every function is a thin dispatcher that validates raw pointer arguments,
 //! delegates to pure-safe functions, and converts `Result` back to C-style error codes.
-//! All functions wrap their execution inside `std::panic::catch_unwind`.
+//! Fallible functions wrap their execution inside `std::panic::catch_unwind`, while infallible
+//! getters return directly after null-pointer validation.
 
 use crate::c_types::{
     roar_audio_block_t, roar_audio_element_config_t, roar_config_t, roar_metadata_t,
@@ -887,20 +888,18 @@ pub unsafe extern "C" fn roar_set_limiter_threshold(roar: *mut roar_t, threshold
 /// # Safety
 ///
 /// The caller must guarantee that:
-/// - `roar` is either null or points to a valid, initialized ROAR object created by `roar_create`
-///   that is not modified concurrently for the duration of this call.
+/// - `roar` is either null or points to a live, initialized ROAR object created by `roar_create`
+///   and not yet destroyed, with no concurrent mutation for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roar_get_limiter_delay(roar: *const roar_t) -> c_int {
-    std::panic::catch_unwind(|| {
-        if roar.is_null() {
-            return 0;
-        }
-        // SAFETY: We checked that `roar` is not null. The caller guarantees `roar` points to a
-        // valid, initialized ROAR object not modified concurrently for the duration of this call.
-        let wrapper = unsafe { &*(roar as *const FfiWrapper) };
-        wrapper.renderer.limiter_delay() as c_int
-    })
-    .unwrap_or(0)
+    if roar.is_null() {
+        return 0;
+    }
+    // SAFETY: `roar` was checked non-null above. By the `# Safety` precondition, it points to a
+    // live, properly aligned, initialized `FfiWrapper` created by `roar_create` with no
+    // concurrent mutation for the duration of this call.
+    let wrapper = unsafe { &*roar.cast::<FfiWrapper>() };
+    wrapper.renderer.limiter_delay() as c_int
 }
 
 /// Enables/disables listener head tracking.
@@ -936,18 +935,18 @@ pub unsafe extern "C" fn roar_enable_head_tracking(roar: *mut roar_t, enable: c_
 /// # Safety
 ///
 /// The caller must guarantee that:
-/// - `roar` points to a valid, initialized ROAR object.
+/// - `roar` is either null or points to a live, initialized ROAR object created by `roar_create`
+///   and not yet destroyed, with no concurrent mutation for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roar_get_samples_per_channel(roar: *const roar_t) -> u32 {
-    std::panic::catch_unwind(|| {
-        if roar.is_null() {
-            return 0;
-        }
-        // SAFETY: The caller guarantees `roar` points to a valid FfiWrapper.
-        let wrapper = unsafe { &*(roar as *const FfiWrapper) };
-        wrapper.renderer.config().samples_per_channel().value()
-    })
-    .unwrap_or(0)
+    if roar.is_null() {
+        return 0;
+    }
+    // SAFETY: `roar` was checked non-null above. By the `# Safety` precondition, it points to a
+    // live, properly aligned, initialized `FfiWrapper` created by `roar_create` with no
+    // concurrent mutation for the duration of this call.
+    let wrapper = unsafe { &*roar.cast::<FfiWrapper>() };
+    wrapper.renderer.config().samples_per_channel().value()
 }
 
 /// Returns the sampling rate for the renderer.
@@ -957,18 +956,18 @@ pub unsafe extern "C" fn roar_get_samples_per_channel(roar: *const roar_t) -> u3
 /// # Safety
 ///
 /// The caller must guarantee that:
-/// - `roar` points to a valid, initialized ROAR object.
+/// - `roar` is either null or points to a live, initialized ROAR object created by `roar_create`
+///   and not yet destroyed, with no concurrent mutation for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roar_get_sampling_rate(roar: *const roar_t) -> u32 {
-    std::panic::catch_unwind(|| {
-        if roar.is_null() {
-            return 0;
-        }
-        // SAFETY: The caller guarantees `roar` points to a valid FfiWrapper.
-        let wrapper = unsafe { &*(roar as *const FfiWrapper) };
-        wrapper.renderer.config().sample_rate().value()
-    })
-    .unwrap_or(0)
+    if roar.is_null() {
+        return 0;
+    }
+    // SAFETY: `roar` was checked non-null above. By the `# Safety` precondition, it points to a
+    // live, properly aligned, initialized `FfiWrapper` created by `roar_create` with no
+    // concurrent mutation for the duration of this call.
+    let wrapper = unsafe { &*roar.cast::<FfiWrapper>() };
+    wrapper.renderer.config().sample_rate().value()
 }
 
 /// Returns the channel count for a given audio element ID.
@@ -978,21 +977,21 @@ pub unsafe extern "C" fn roar_get_sampling_rate(roar: *const roar_t) -> u32 {
 /// # Safety
 ///
 /// The caller must guarantee that:
-/// - `roar` points to a valid, initialized ROAR object.
+/// - `roar` is either null or points to a live, initialized ROAR object created by `roar_create`
+///   and not yet destroyed, with no concurrent mutation for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roar_get_number_of_audio_element_channels(
     roar: *const roar_t,
     id: u32,
 ) -> u32 {
-    std::panic::catch_unwind(|| {
-        if roar.is_null() {
-            return 0;
-        }
-        // SAFETY: The caller guarantees `roar` points to a valid FfiWrapper.
-        let wrapper = unsafe { &*(roar as *const FfiWrapper) };
-        wrapper.renderer.element_channels(id).map_or(0, |c| c.get() as u32)
-    })
-    .unwrap_or(0)
+    if roar.is_null() {
+        return 0;
+    }
+    // SAFETY: `roar` was checked non-null above. By the `# Safety` precondition, it points to a
+    // live, properly aligned, initialized `FfiWrapper` created by `roar_create` with no
+    // concurrent mutation for the duration of this call.
+    let wrapper = unsafe { &*roar.cast::<FfiWrapper>() };
+    wrapper.renderer.element_channels(id).map_or(0, |c| c.get() as u32)
 }
 
 /// Returns the output channel count for the renderer.
@@ -1002,18 +1001,18 @@ pub unsafe extern "C" fn roar_get_number_of_audio_element_channels(
 /// # Safety
 ///
 /// The caller must guarantee that:
-/// - `roar` points to a valid, initialized ROAR object.
+/// - `roar` is either null or points to a live, initialized ROAR object created by `roar_create`
+///   and not yet destroyed, with no concurrent mutation for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roar_get_number_of_output_channels(roar: *const roar_t) -> u32 {
-    std::panic::catch_unwind(|| {
-        if roar.is_null() {
-            return 0;
-        }
-        // SAFETY: The caller guarantees `roar` points to a valid FfiWrapper.
-        let wrapper = unsafe { &*(roar as *const FfiWrapper) };
-        wrapper.renderer.config().output_layout().channels().get() as u32
-    })
-    .unwrap_or(0)
+    if roar.is_null() {
+        return 0;
+    }
+    // SAFETY: `roar` was checked non-null above. By the `# Safety` precondition, it points to a
+    // live, properly aligned, initialized `FfiWrapper` created by `roar_create` with no
+    // concurrent mutation for the duration of this call.
+    let wrapper = unsafe { &*roar.cast::<FfiWrapper>() };
+    wrapper.renderer.config().output_layout().channels().get() as u32
 }
 
 /// Returns the total count of registered audio elements.
@@ -1023,16 +1022,16 @@ pub unsafe extern "C" fn roar_get_number_of_output_channels(roar: *const roar_t)
 /// # Safety
 ///
 /// The caller must guarantee that:
-/// - `roar` points to a valid, initialized ROAR object.
+/// - `roar` is either null or points to a live, initialized ROAR object created by `roar_create`
+///   and not yet destroyed, with no concurrent mutation for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roar_get_number_of_audio_elements(roar: *const roar_t) -> u32 {
-    std::panic::catch_unwind(|| {
-        if roar.is_null() {
-            return 0;
-        }
-        // SAFETY: The caller guarantees `roar` points to a valid FfiWrapper.
-        let wrapper = unsafe { &*(roar as *const FfiWrapper) };
-        wrapper.renderer.number_of_audio_elements() as u32
-    })
-    .unwrap_or(0)
+    if roar.is_null() {
+        return 0;
+    }
+    // SAFETY: `roar` was checked non-null above. By the `# Safety` precondition, it points to a
+    // live, properly aligned, initialized `FfiWrapper` created by `roar_create` with no
+    // concurrent mutation for the duration of this call.
+    let wrapper = unsafe { &*roar.cast::<FfiWrapper>() };
+    wrapper.renderer.number_of_audio_elements() as u32
 }
