@@ -23,7 +23,14 @@ mod test {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::test_helpers::{create_planar_buffer_mut, create_planar_buffer_ref};
+    use crate::test_helpers::{
+        create_channel_based_config, create_planar_buffer_mut, create_planar_buffer_ref, TestRoar,
+    };
+    use aom_roar::c_types::{roar_audio_block_t, roar_layout_t};
+    use aom_roar::ffi::{
+        roar_add_audio_element, roar_add_audio_group, roar_enable_limiter, roar_render,
+        roar_update_audio_element_data,
+    };
     use aom_roar::{
         AudioElementConfig, BinauralFilterProfile, ChannelBasedConfig, Config, Decibels,
         ElementRenderingConfig, Gain, HeadphonesRenderingMode, HighOrderAmbisonics, InputLayout,
@@ -503,5 +510,88 @@ mod test {
             let res = renderer.render(&[(element_id, input_buffer_ref)], &mut output_buffer);
             expect_ok!(res);
         });
+    }
+
+    /// Verifies that updating planar input buffers and rendering through the C FFI
+    /// (`roar_update_audio_element_data` + `roar_render`) does not allocate memory on the heap
+    /// across multiple blocks for standard configurations.
+    #[gtest]
+    fn ffi_update_and_render_does_not_allocate_memory() -> Result<()> {
+        let frame_size: usize = 128;
+        let sample_rate: u32 = 48000;
+        let input_channels: usize = 6;
+        let output_channels: usize = 2;
+        let element_id: u32 = 1;
+
+        let roar =
+            TestRoar::new(roar_layout_t::ck_roar_layout_stereo, frame_size as u32, sample_rate);
+        // SAFETY: By `TestRoar`'s safety invariant, `roar.ptr()` points to a live, initialized
+        // `roar_t` created by `roar_create` with exclusive access for this call.
+        let group_id = unsafe { roar_add_audio_group(roar.ptr()) };
+        verify_that!(group_id, ge(0))?;
+        let element_cfg = create_channel_based_config(roar_layout_t::ck_roar_layout_51);
+        // SAFETY: `roar.ptr()` satisfies `TestRoar`'s invariant with exclusive access;
+        // `&element_cfg` is a reference to a fully initialized stack `roar_audio_element_config_t`
+        // (readable and aligned for this call).
+        let add_res = unsafe {
+            roar_add_audio_element(roar.ptr(), group_id as u32, element_id, &element_cfg)
+        };
+        verify_that!(add_res, eq(0))?;
+        // SAFETY: By `TestRoar`'s safety invariant, `roar.ptr()` points to a live, initialized
+        // `roar_t` created by `roar_create` with exclusive access for this call.
+        let limiter_res = unsafe { roar_enable_limiter(roar.ptr(), 1) };
+        verify_that!(limiter_res, eq(0))?;
+        let mut input_samples = vec![0.5f32; input_channels * frame_size];
+        let mut input_block = roar_audio_block_t {
+            data: input_samples.as_mut_ptr(),
+            channels: input_channels as u32,
+            samples_per_channel: frame_size as u32,
+        };
+        let mut output_samples = vec![0.0f32; output_channels * frame_size];
+        let mut output_block = roar_audio_block_t {
+            data: output_samples.as_mut_ptr(),
+            channels: output_channels as u32,
+            samples_per_channel: frame_size as u32,
+        };
+
+        let (update1_res, render1_res, update2_res, render2_res) = assert_zero_allocations(|| {
+            // SAFETY: `roar.ptr()` satisfies `TestRoar`'s invariant with exclusive access; `&mut
+            // input_block` is aligned, initialized, readable, and unmutated; `input_block.data`
+            // points to `input_samples`, a single live, `f32`-aligned `Vec<f32>` allocation of
+            // `6 * 128 = 768` initialized `f32` elements (no wraparound) valid for reads and
+            // unmutated for this call; `roar.ptr()`, `input_block`, and `input_samples` are
+            // mutually disjoint.
+            let update1 =
+                unsafe { roar_update_audio_element_data(roar.ptr(), element_id, &mut input_block) };
+            // SAFETY: `roar.ptr()` satisfies `TestRoar`'s invariant with exclusive access; `&mut
+            // output_block` is aligned, initialized, and valid for exclusive reads and writes;
+            // `output_block.data` points to `output_samples`, a single live, `f32`-aligned
+            // `Vec<f32>` allocation valid for exclusive reads and writes of `2 * 128 = 256` `f32`
+            // elements (no wraparound); `roar.ptr()`, `output_block`, and `output_samples` are
+            // mutually disjoint and remain live for this call.
+            let render1 = unsafe { roar_render(roar.ptr(), &mut output_block) };
+            // SAFETY: `roar.ptr()` satisfies `TestRoar`'s invariant with exclusive access; `&mut
+            // input_block` is aligned, initialized, readable, and unmutated; `input_block.data`
+            // points to `input_samples`, a single live, `f32`-aligned `Vec<f32>` allocation of
+            // `6 * 128 = 768` initialized `f32` elements (no wraparound) valid for reads and
+            // unmutated for this call; `roar.ptr()`, `input_block`, and `input_samples` are
+            // mutually disjoint.
+            let update2 =
+                unsafe { roar_update_audio_element_data(roar.ptr(), element_id, &mut input_block) };
+            // SAFETY: `roar.ptr()` satisfies `TestRoar`'s invariant with exclusive access; `&mut
+            // output_block` is aligned, initialized, and valid for exclusive reads and writes;
+            // `output_block.data` points to `output_samples`, a single live, `f32`-aligned
+            // `Vec<f32>` allocation valid for exclusive reads and writes of `2 * 128 = 256` `f32`
+            // elements (no wraparound); `roar.ptr()`, `output_block`, and `output_samples` are
+            // mutually disjoint and remain live for this call.
+            let render2 = unsafe { roar_render(roar.ptr(), &mut output_block) };
+            (update1, render1, update2, render2)
+        });
+
+        expect_that!(update1_res, eq(0));
+        expect_that!(render1_res, eq(0));
+        expect_that!(update2_res, eq(0));
+        expect_that!(render2_res, eq(0));
+        Ok(())
     }
 }

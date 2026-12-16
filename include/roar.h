@@ -635,10 +635,12 @@ int roar_update_audio_element_metadata(roar_t* roar, uint32_t id,
  * @param roar Valid renderer handle.
  * @param id Unique ID of an active audio element.
  * @param data Non-null planar audio block whose `channels` equals
- *     `roar_get_number_of_audio_element_channels(roar, id)` and whose `data`
- *     points to `channels * samples_per_channel` contiguous `float` samples.
+ *     `roar_get_number_of_audio_element_channels(roar, id)`, whose
+ *     `samples_per_channel` equals `roar_get_samples_per_channel(roar)`, and
+ *     whose `data` is aligned for `float` and points to
+ *     `channels * samples_per_channel` contiguous `float` samples.
  * @return `ck_roar_ok` (`0`) on success, or `ck_roar_error_inval` (`-22`) on
- *     invalid arguments or channel count mismatch.
+ *     invalid arguments, alignment error, or dimension mismatch.
  */
 int roar_update_audio_element_data(roar_t* roar, uint32_t id,
                                    roar_audio_block_t* data);

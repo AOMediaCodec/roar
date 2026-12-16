@@ -582,14 +582,3 @@ pub struct roar_animated_cartesian_t {
     /// Z axis position animation parameters.
     pub z: roar_animated_data_float32_t,
 }
-
-/// A wrapper that manages the audio renderer and input buffers for FFI integration.
-///
-/// This struct bridges the C API and the safe Rust `RoarRenderer` implementation. It encapsulates
-/// the renderer's state and caches input planar buffers for subsequent render calls.
-pub struct FfiWrapper {
-    /// The underlying active RoarRenderer instance.
-    pub renderer: crate::renderer::RoarRenderer,
-    /// Cache of input planar buffers for each active element ID.
-    pub inputs: std::collections::HashMap<u32, Vec<Vec<f32>>>,
-}

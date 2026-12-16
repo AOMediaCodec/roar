@@ -10,8 +10,8 @@
 
 //! Translations between C and Rust types for the C API.
 
-use crate::c_types::roar_audio_block_t;
-use crate::c_types::roar_audio_element_config_t;
+use crate::c_types::{roar_audio_block_t, roar_audio_element_config_t};
+use crate::common::definitions::OarError;
 
 impl roar_audio_block_t {
     /// Views the planar audio block as a collection of safe, immutable float slices.
@@ -84,6 +84,69 @@ impl roar_audio_block_t {
         };
 
         full_slice.chunks_exact_mut(self.samples_per_channel as usize).collect()
+    }
+
+    /// Validates and views the contiguous planar sample data from this C audio block as a single
+    /// immutable slice without allocating on the heap.
+    ///
+    /// Validates that `self.data` is non-null and properly aligned for `f32`, and that
+    /// `self.channels` and `self.samples_per_channel` match `expected_channels` and
+    /// `expected_samples_per_channel`.
+    ///
+    /// # Arguments
+    /// * `expected_channels` - Number of channels configured for the target audio element; must be
+    ///   non-zero.
+    /// * `expected_samples_per_channel` - Frame size in samples per channel configured on the
+    ///   renderer; must be non-zero.
+    ///
+    /// # Returns
+    /// - `Ok(&[f32])` viewing `expected_channels * expected_samples_per_channel` contiguous planar
+    ///   samples.
+    /// - `Err(OarError::InvalidParameter)` if `self.data` is null or unaligned, or if dimensions
+    ///   are zero, overflow `isize::MAX`, or do not match the expected shape.
+    ///
+    /// # Safety
+    /// The caller must guarantee that when `self.data` is non-null and aligned for `f32`,
+    /// `self.channels` and `self.samples_per_channel` are non-zero and match `expected_channels`
+    /// and `expected_samples_per_channel`, and `expected_channels * expected_samples_per_channel *
+    /// size_of::<f32>() <= isize::MAX`:
+    /// - `self.data` points within a single live allocated object (without address-space
+    ///   wraparound) containing at least `expected_channels * expected_samples_per_channel`
+    ///   consecutive, initialized `f32` values.
+    /// - That memory region remains live, valid for reads, and is not mutated through any access
+    ///   path for the entire lifetime of the returned slice.
+    ///
+    /// If these preconditions hold and this method returns `Ok(slice)`, `slice.len() ==
+    /// expected_channels * expected_samples_per_channel`.
+    pub(crate) unsafe fn as_planar_slice(
+        &self,
+        expected_channels: usize,
+        expected_samples_per_channel: usize,
+    ) -> Result<&[f32], OarError> {
+        if self.data.is_null()
+            || !self.data.is_aligned()
+            || self.channels == 0
+            || self.samples_per_channel == 0
+            || self.channels as usize != expected_channels
+            || self.samples_per_channel as usize != expected_samples_per_channel
+        {
+            return Err(OarError::InvalidParameter);
+        }
+
+        let total_samples = expected_channels
+            .checked_mul(expected_samples_per_channel)
+            .filter(|&total| total <= isize::MAX as usize / std::mem::size_of::<f32>())
+            .ok_or(OarError::InvalidParameter)?;
+
+        // SAFETY:
+        // - `self.data` was verified non-null and aligned for `f32`, `expected_channels` and
+        //   `expected_samples_per_channel` are non-zero, and `total_samples` satisfies
+        //   `total_samples * size_of::<f32>() <= isize::MAX as usize`.
+        // - By `# Safety`, `self.data` points within a single live allocation (without
+        //   address-space wraparound) containing at least `total_samples` consecutive, initialized
+        //   `f32` elements that remain live, valid for reads, and unmutated through any access
+        //   path for the entire lifetime of the returned slice.
+        Ok(unsafe { std::slice::from_raw_parts(self.data.cast_const(), total_samples) })
     }
 }
 
@@ -946,18 +1009,19 @@ impl TryFrom<crate::c_types::roar_animated_cartesian_t>
 mod test {
     use crate::c_types::{
         roar_animated_cartesian_t, roar_animated_data_float32_t, roar_animated_float32_t,
-        roar_animated_polar_t, roar_audio_element_config_t, roar_audio_element_type_t,
-        roar_binaural_filter_profile_t, roar_coordinate_type_t, roar_headphones_rendering_mode_t,
-        roar_layout_t, roar_metadata_gain_t, roar_metadata_gain_union_t,
-        roar_metadata_object_positions_t, roar_metadata_t, roar_metadata_type_t,
-        roar_metadata_union_t, roar_param_type_t, roar_polar_t, roar_quaternion_t,
-        ROAR_PARAMETER_SET_FLAG_IAMF_ELEMENT_RENDERING_CONFIG,
+        roar_animated_polar_t, roar_audio_block_t, roar_audio_element_config_t,
+        roar_audio_element_type_t, roar_binaural_filter_profile_t, roar_coordinate_type_t,
+        roar_headphones_rendering_mode_t, roar_layout_t, roar_metadata_gain_t,
+        roar_metadata_gain_union_t, roar_metadata_object_positions_t, roar_metadata_t,
+        roar_metadata_type_t, roar_metadata_union_t, roar_param_type_t, roar_polar_t,
+        roar_quaternion_t, ROAR_PARAMETER_SET_FLAG_IAMF_ELEMENT_RENDERING_CONFIG,
     };
     use crate::common::definitions::{
         AnimatedCartesian, AnimatedFloat32, AnimatedPolar, AudioElementConfig, ChannelBasedConfig,
         Decibels, Gain, InputLayout, OarError, ObjectPosition, PolarCoordinate,
     };
     use googletest::prelude::*;
+    use rstest::rstest;
     use std::mem::MaybeUninit;
 
     #[gtest]
@@ -1227,5 +1291,83 @@ mod test {
         )
         .unwrap()]);
         expect_that!(result, ok(eq(&expected)));
+    }
+
+    #[gtest]
+    fn as_planar_slice_with_matching_dimensions_returns_contiguous_slice() {
+        let mut src_samples = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let block = roar_audio_block_t {
+            data: src_samples.as_mut_ptr(),
+            channels: 2,
+            samples_per_channel: 3,
+        };
+
+        // SAFETY: `block.data` points to `src_samples`, a single live, `f32`-aligned stack array
+        // of `2 * 3 = 6` consecutive, initialized `f32` elements (`6 * size_of::<f32>() <=
+        // isize::MAX`, no address-space wraparound) that remains live, valid for reads, and
+        // unmutated for the entire lifetime of the returned slice.
+        let result = unsafe { block.as_planar_slice(2, 3) };
+
+        expect_that!(result, ok(eq(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0][..])));
+    }
+
+    #[gtest]
+    fn as_planar_slice_with_null_pointer_returns_invalid_parameter() {
+        let null_block =
+            roar_audio_block_t { data: std::ptr::null_mut(), channels: 2, samples_per_channel: 2 };
+
+        // SAFETY: `null_block.data` is null, so `as_planar_slice`'s `# Safety` precondition
+        // (which applies only when `self.data` is non-null) is vacuously satisfied.
+        let result = unsafe { null_block.as_planar_slice(2, 2) };
+
+        expect_that!(result, err(eq(OarError::InvalidParameter)));
+    }
+
+    #[gtest]
+    fn as_planar_slice_with_misaligned_pointer_returns_invalid_parameter() {
+        let mut aligned_storage = [0.0f32; 5];
+        // Advancing an `f32`-aligned pointer (alignment 4) by 1 byte produces a pointer at
+        // `addr % 4 == 1`, which is guaranteed misaligned for `f32`.
+        let unaligned_ptr = aligned_storage.as_mut_ptr().cast::<u8>().wrapping_add(1).cast::<f32>();
+        assert!(!unaligned_ptr.is_aligned());
+        let unaligned_block =
+            roar_audio_block_t { data: unaligned_ptr, channels: 2, samples_per_channel: 2 };
+
+        // SAFETY: `unaligned_block.data` is misaligned for `f32` (guaranteed by offsetting an
+        // `f32`-aligned array by 1 byte and verified above), so `as_planar_slice`'s `# Safety`
+        // precondition (which applies only when `self.data` is aligned for `f32`) is vacuously
+        // satisfied.
+        let result = unsafe { unaligned_block.as_planar_slice(2, 2) };
+
+        expect_that!(result, err(eq(OarError::InvalidParameter)));
+    }
+
+    #[rstest]
+    #[case::mismatched_channels(2, 2, 1, 2)]
+    #[case::mismatched_samples(2, 2, 2, 4)]
+    #[case::zero_channels(0, 2, 0, 2)]
+    #[case::zero_samples(2, 0, 2, 0)]
+    #[case::overflowing_sample_count(u32::MAX, u32::MAX, u32::MAX as usize, u32::MAX as usize)]
+    #[googletest::test]
+    fn as_planar_slice_with_invalid_dimensions_returns_invalid_parameter(
+        #[case] block_channels: u32,
+        #[case] block_samples: u32,
+        #[case] expected_channels: usize,
+        #[case] expected_samples: usize,
+    ) {
+        let mut src_samples = [1.0f32, 2.0, 3.0, 4.0];
+        let block = roar_audio_block_t {
+            data: src_samples.as_mut_ptr(),
+            channels: block_channels,
+            samples_per_channel: block_samples,
+        };
+
+        // SAFETY: Every test case violates at least one guard in `as_planar_slice`'s `# Safety`
+        // conditional clause (either `channels` / `samples_per_channel` is zero or does not match
+        // `(expected_channels, expected_samples)`, or `expected_channels * expected_samples *
+        // size_of::<f32>() > isize::MAX`), so its allocation precondition is vacuously satisfied.
+        let result = unsafe { block.as_planar_slice(expected_channels, expected_samples) };
+
+        expect_that!(result, err(eq(OarError::InvalidParameter)));
     }
 }
