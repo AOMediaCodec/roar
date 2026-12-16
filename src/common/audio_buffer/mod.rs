@@ -78,11 +78,22 @@ pub struct PlanarBufferMut<'a, 'b> {
 }
 
 impl AudioBuffer {
-    /// Constructs a new `AudioBuffer` with given channels and frames counts.
+    /// Constructs a new zero-initialized `AudioBuffer` with `num_channels` enabled channels and
+    /// `num_frames` frames per channel.
     pub fn new(num_channels: usize, num_frames: usize) -> Self {
-        let mut buffer = Self { num_frames, data: Vec::new(), channel_specs: Vec::new() };
-        buffer.init_channel_views(num_channels);
-        buffer
+        let stride = find_next_aligned_array_index(
+            num_frames,
+            std::mem::size_of::<f32>(),
+            MEMORY_ALIGNMENT_BYTES,
+        );
+        let data_size = num_channels * stride;
+        // Allocate via `vec![0.0; data_size]` rather than `Vec::new()` + `resize` so fresh
+        // buffers use zeroed allocation (`calloc` / Operating System (OS) zero pages) instead of
+        // `malloc` + `memset`.
+        let data = vec![0.0_f32; data_size];
+        let channel_specs =
+            (0..num_channels).map(|i| ChannelSpec::new(i * stride, num_frames)).collect();
+        Self { num_frames, data, channel_specs }
     }
 
     /// Allocates memory and initializes `ChannelSpec` specifications.
@@ -93,7 +104,12 @@ impl AudioBuffer {
             MEMORY_ALIGNMENT_BYTES,
         );
         let data_size = num_channels * stride;
-        self.data.resize(data_size, 0.0);
+        if self.data.capacity() == 0 {
+            // Route first-time allocation on a default-constructed buffer through `calloc`.
+            self.data = vec![0.0_f32; data_size];
+        } else {
+            self.data.resize(data_size, 0.0);
+        }
         self.channel_specs.clear();
         self.channel_specs.reserve(num_channels);
         for i in 0..num_channels {
