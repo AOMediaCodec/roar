@@ -28,6 +28,8 @@ bazelisk test equivalence_testing:all         # C++ equivalence tests
 bazelisk run -c opt equivalence_testing/benchmarks:benchmarks  # benchmarks
 ```
 
+The render benchmarks run at frame sizes of 256 and 1024 samples.
+
 ### Integrating
 
 1.  Add `aom-roar` to your `MODULE.bazel`:
