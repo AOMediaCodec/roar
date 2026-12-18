@@ -13,9 +13,18 @@ Valid sections are:
 -   'Fixed' for any bug fixes.
 -   'Security' in case of vulnerabilities.
 
-## [Unreleased]
+## [1.2.1] - 2026-12-18
 
-Changes in the repo not yet in a release will appear here.
+### [Changed]
+
+-   Various setup and rendering performance optimizations improving resampled
+    binaural setup by ~55%, dynamic object rendering by ~15–30%, and channel,
+    ambisonic, and gain rendering by ~4–18%.
+
+### [Fixed]
+
+-   Added missing `i686-linux-android` to the MODULE.bazel `platform_triples`
+    list.
 
 ## [1.2.0] - 2026-12-02
 
