@@ -22,6 +22,7 @@ use crate::common::definitions::{
 };
 use crate::renderer::audio_renderer_api::AudioRenderer;
 use crate::renderer::olr::block_processing_channel::BlockProcessingChannel;
+#[cfg(test)]
 use crate::renderer::olr::custom_gain_calculator::CustomGainCalculator;
 use crate::renderer::olr::gain_calculator::GainCalculator;
 use std::sync::Arc;
@@ -49,6 +50,7 @@ pub struct ObjectRenderer {
 }
 
 impl ObjectRenderer {
+    #[cfg(test)]
     /// Creates a new `ObjectRenderer` for the specified target output layout.
     ///
     /// # Arguments
@@ -66,7 +68,20 @@ impl ObjectRenderer {
         max_block_size: Samples,
     ) -> Result<Self, OarError> {
         let gain_calculator = Arc::new(CustomGainCalculator::new(output_layout)?);
+        Self::with_gain_calculator(output_layout, sample_rate, max_block_size, gain_calculator)
+    }
+
+    /// Reuses immutable geometry from the owning rendering context only.
+    pub(crate) fn with_gain_calculator(
+        output_layout: OutputLayout,
+        sample_rate: SampleRate,
+        max_block_size: Samples,
+        gain_calculator: Arc<dyn GainCalculator>,
+    ) -> Result<Self, OarError> {
         let output_channels = gain_calculator.gains_count();
+        if output_channels != output_layout.channels().get() {
+            return Err(OarError::InvalidParameter);
+        }
         Ok(ObjectRenderer {
             gain_calculator,
             sample_rate,

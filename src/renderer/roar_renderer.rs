@@ -29,8 +29,11 @@ use crate::renderer::ear::ear_renderer::EarRenderer;
 use crate::renderer::gain_parameter::{generate_gain_multipliers, GainParameter, GainUpdate};
 use crate::renderer::obr::common::constants::MAX_SUPPORTED_NUM_INPUT_CHANNELS;
 use crate::renderer::obr::renderer::ObrAudioRendererAdapter;
+use crate::renderer::olr::custom_gain_calculator::CustomGainCalculator;
+use crate::renderer::olr::gain_calculator::GainCalculator;
 use crate::renderer::olr::object_renderer::ObjectRenderer;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const MAX_OUTPUT_CHANNELS: usize = 25;
 
@@ -128,6 +131,8 @@ pub struct RoarRenderer {
     gain_scratch_buf: Vec<f32>,
     /// Interval in samples for processing object position metadata.
     pub(crate) object_position_metadata_samples: Samples,
+    // Object elements share one loudspeaker layout. Binaural objects use OBR instead.
+    olr_geometry: Option<(OutputLayout, Arc<dyn GainCalculator>)>,
 }
 
 impl RoarRenderer {
@@ -324,6 +329,7 @@ impl RoarRenderer {
             group_gains: HashMap::new(),
             gain_scratch_buf: vec![1.0f32; samples],
             object_position_metadata_samples: config.samples_per_channel(),
+            olr_geometry: None,
         })
     }
 
@@ -391,8 +397,23 @@ impl RoarRenderer {
         Ok(new_id)
     }
 
+    fn shared_olr_geometry(
+        &mut self,
+        layout: OutputLayout,
+    ) -> Result<Arc<dyn GainCalculator>, OarError> {
+        if let Some((prepared_layout, calculator)) = &self.olr_geometry {
+            if *prepared_layout != layout {
+                return Err(OarError::InvalidParameter);
+            }
+            return Ok(Arc::clone(calculator));
+        }
+        let calculator: Arc<dyn GainCalculator> = Arc::new(CustomGainCalculator::new(layout)?);
+        self.olr_geometry = Some((layout, Arc::clone(&calculator)));
+        Ok(calculator)
+    }
+
     fn instantiate_sub_renderer(
-        &self,
+        &mut self,
         id: u32,
         config: &AudioElementConfig,
         target_layout: OutputLayout,
@@ -411,10 +432,11 @@ impl RoarRenderer {
             AudioElementConfig::SceneBased(_) => {
                 Box::new(EarRenderer::with_output_layout(target_layout))
             }
-            AudioElementConfig::ObjectBased(_obc) => Box::new(ObjectRenderer::new(
+            AudioElementConfig::ObjectBased(_obc) => Box::new(ObjectRenderer::with_gain_calculator(
                 target_layout,
                 self.config.sample_rate(),
                 self.config.samples_per_channel(),
+                self.shared_olr_geometry(target_layout)?,
             )?),
         };
 
@@ -895,6 +917,26 @@ mod test {
     use crate::common::config::{BinauralFilterProfile, ElementRenderingConfig};
     use crate::common::definitions::{ChannelBasedConfig, InputLayout, SampleRate};
     use googletest::prelude::*;
+
+    #[gtest]
+    fn object_geometry_is_shared_only_within_one_renderer_and_layout() {
+        let samples = Samples::new(256).unwrap();
+        let config =
+            Config::new(OutputLayout::Stereo, samples, SampleRate::new(48000).unwrap()).unwrap();
+        let mut renderer = RoarRenderer::create(&config).unwrap();
+        let mut other = RoarRenderer::create(&config).unwrap();
+        expect_true!(renderer.olr_geometry.is_none());
+
+        let first = renderer.shared_olr_geometry(OutputLayout::Stereo).unwrap();
+        expect_that!(
+            renderer.shared_olr_geometry(OutputLayout::Binaural),
+            err(eq(&OarError::InvalidParameter))
+        );
+        let second = renderer.shared_olr_geometry(OutputLayout::Stereo).unwrap();
+        let separate = other.shared_olr_geometry(OutputLayout::Stereo).unwrap();
+        expect_true!(Arc::ptr_eq(&first, &second));
+        expect_false!(Arc::ptr_eq(&first, &separate));
+    }
 
     #[gtest]
     fn update_element_gain_for_binaural_element_does_not_queue_individual_element_gains() {
