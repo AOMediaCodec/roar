@@ -56,6 +56,7 @@ pub struct AudioElementsRenderer {
     active_elements: HashMap<u32, AudioElementConfig>,
     positions_queues: BTreeMap<u32, ElementPositionsContext>,
     sub_frame_samples: Option<Samples>,
+    fixed_block_samples: Option<Samples>,
     sub_out_buffer: Vec<f32>,
     num_out_channels: ChannelCount,
     /// Underlying spatial rendering backend (e.g. `ObjectRenderer`, `EarRenderer`).
@@ -83,6 +84,7 @@ impl Clone for AudioElementsRenderer {
             active_elements: self.active_elements.clone(),
             positions_queues: self.positions_queues.clone(),
             sub_frame_samples: self.sub_frame_samples,
+            fixed_block_samples: self.fixed_block_samples,
             sub_out_buffer: Vec::new(),
             num_out_channels: self.num_out_channels,
             sub_renderer: None,
@@ -115,6 +117,7 @@ impl AudioElementsRenderer {
             active_elements: HashMap::new(),
             positions_queues: BTreeMap::new(),
             sub_frame_samples,
+            fixed_block_samples: None,
             sub_out_buffer: vec![0.0; req_size],
             num_out_channels,
             sub_renderer: None,
@@ -150,14 +153,31 @@ impl AudioElementsRenderer {
             active_elements: HashMap::new(),
             positions_queues: BTreeMap::new(),
             sub_frame_samples,
+            fixed_block_samples: None,
             sub_out_buffer: vec![0.0; req_size],
             num_out_channels,
             sub_renderer: Some(sub),
         }
     }
 
+    /// Creates a router for a caller that always renders exactly one configured block.
+    /// A full metadata unit writes directly to the caller's output. Only smaller
+    /// units need an intermediate buffer for multichannel output.
+    pub(crate) fn with_fixed_block_backend(
+        sub: Box<dyn AudioRenderer>,
+        channels: ChannelCount,
+        block_samples: Samples,
+        metadata_samples: Samples,
+    ) -> Self {
+        let mut renderer = Self::with_backend(sub, channels, None);
+        renderer.fixed_block_samples = Some(block_samples);
+        renderer.set_sub_frame_samples(Some(metadata_samples));
+        renderer
+    }
+
     /// Sets or updates the sub-frame block size in samples.
     pub fn set_sub_frame_samples(&mut self, samples: Option<Samples>) {
+        let samples = samples.filter(|size| Some(*size) != self.fixed_block_samples);
         self.sub_frame_samples = samples;
         let samples_val = samples.map(|s| s.value() as usize).unwrap_or(0);
         let req_size = self.num_out_channels.get() * samples_val;
@@ -639,6 +659,42 @@ mod test {
             output.fill(1.0);
             Ok(())
         }
+    }
+
+    #[gtest]
+    fn fixed_block_router_allocates_scratch_only_when_subframes_are_requested() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mock = Box::new(SharedMockRenderer::new(state.clone()));
+        let block = Samples::new(8).unwrap();
+        let half = Samples::new(4).unwrap();
+        let mut router = AudioElementsRenderer::with_fixed_block_backend(
+            mock,
+            ChannelCount::new(2).unwrap(),
+            block,
+            block,
+        );
+        let config = AudioElementConfig::ObjectBased(ObjectBasedConfig::new(1, None).unwrap());
+        router.add_element(10, &config).unwrap();
+        assert_eq!(router.sub_out_buffer.capacity(), 0);
+
+        let data = [1.0f32; 8];
+        let inputs = [&data[..]];
+        for (unit, expected_len) in [(block, 0), (half, 8), (block, 8)] {
+            router.set_metadata_unit_to_process(unit).unwrap();
+            let mut left = [0.0; 8];
+            let mut right = [0.0; 8];
+            let mut channels = [&mut left[..], &mut right[..]];
+            let input = PlanarBufferRef::new(&inputs, 1, block).unwrap();
+            let mut output = PlanarBufferMut::new(&mut channels, 2, block).unwrap();
+            router.render(input, &mut output).unwrap();
+            assert_eq!(left, data);
+            assert_eq!(right, data);
+            assert_eq!(router.sub_out_buffer.len(), expected_len);
+        }
+
+        let state = state.lock().unwrap();
+        let lengths: Vec<_> = state.renders.iter().map(Vec::len).collect();
+        assert_eq!(lengths, [8, 4, 4, 8]);
     }
 
     #[gtest]
