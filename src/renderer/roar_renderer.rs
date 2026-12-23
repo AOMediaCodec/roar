@@ -418,10 +418,11 @@ impl RoarRenderer {
             )?),
         };
 
-        let router = AudioElementsRenderer::with_backend(
+        let router = AudioElementsRenderer::with_fixed_block_backend(
             sub,
             target_layout.channels(),
-            Some(self.object_position_metadata_samples),
+            self.config.samples_per_channel(),
+            self.object_position_metadata_samples,
         );
 
         let mut active_sub: Box<dyn AudioRenderer> = Box::new(router);

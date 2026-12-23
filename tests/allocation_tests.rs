@@ -265,6 +265,19 @@ mod test {
             let res = renderer.render(&inputs_arg, &mut output_buffer);
             expect_ok!(res);
         });
+
+        // Include position submission in the allocation check for consecutive full blocks.
+        let next = ObjectPosition::Polar(vec![
+            PolarCoordinate::new_from_floats(30.0, 0.0, 1.0).unwrap(),
+        ]);
+        let duration = Samples::new(frame_size as u32).unwrap();
+        for position in [&next, &pos] {
+            assert_zero_allocations(|| {
+                renderer.update_element_positions(element_id, position, duration).unwrap();
+                let input = create_planar_buffer_ref(&input_refs, frame_size);
+                renderer.render(&[(element_id, input)], &mut output_buffer).unwrap();
+            });
+        }
     }
 
     /// Verifies that the first un-warmed `render()` of a world-locked object-based element under
