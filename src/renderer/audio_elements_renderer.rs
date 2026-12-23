@@ -19,8 +19,9 @@
 
 use crate::common::definitions::ChannelCount;
 use crate::common::definitions::{
-    AudioElementConfig, DownmixMode, Gain, Interpolate, OarError, ObjectPosition, PlanarBufferMut,
-    PlanarBufferRef, Quaternion, Samples, MAX_OUTPUT_CHANNEL_COUNT, METADATA_QUEUE_CAPACITY,
+    AudioElementConfig, DownmixMode, Gain, Interpolate, MAX_OUTPUT_CHANNEL_COUNT,
+    METADATA_QUEUE_CAPACITY, OarError, ObjectPosition, PlanarBufferMut, PlanarBufferRef,
+    PolarCoordinate, Quaternion, Samples,
 };
 use crate::renderer::audio_renderer_api::AudioRenderer;
 use crate::utility::oar_utils::cartesian_to_polar_sector_float32;
@@ -57,6 +58,8 @@ pub struct AudioElementsRenderer {
     positions_queues: BTreeMap<u32, ElementPositionsContext>,
     sub_frame_samples: Option<Samples>,
     fixed_block_samples: Option<Samples>,
+    // Loaned to the front queued position and reclaimed when it expires.
+    mono_position: Option<Vec<PolarCoordinate>>,
     sub_out_buffer: Vec<f32>,
     num_out_channels: ChannelCount,
     /// Underlying spatial rendering backend (e.g. `ObjectRenderer`, `EarRenderer`).
@@ -85,6 +88,7 @@ impl Clone for AudioElementsRenderer {
             positions_queues: self.positions_queues.clone(),
             sub_frame_samples: self.sub_frame_samples,
             fixed_block_samples: self.fixed_block_samples,
+            mono_position: self.mono_position.as_ref().map(|v| Vec::with_capacity(v.capacity())),
             sub_out_buffer: Vec::new(),
             num_out_channels: self.num_out_channels,
             sub_renderer: None,
@@ -118,6 +122,7 @@ impl AudioElementsRenderer {
             positions_queues: BTreeMap::new(),
             sub_frame_samples,
             fixed_block_samples: None,
+            mono_position: None,
             sub_out_buffer: vec![0.0; req_size],
             num_out_channels,
             sub_renderer: None,
@@ -154,6 +159,7 @@ impl AudioElementsRenderer {
             positions_queues: BTreeMap::new(),
             sub_frame_samples,
             fixed_block_samples: None,
+            mono_position: None,
             sub_out_buffer: vec![0.0; req_size],
             num_out_channels,
             sub_renderer: Some(sub),
@@ -194,6 +200,11 @@ impl AudioElementsRenderer {
     pub fn add_element(&mut self, id: u32, config: &AudioElementConfig) -> Result<(), OarError> {
         if self.active_elements.contains_key(&id) {
             return Err(OarError::InvalidParameter);
+        }
+        if self.fixed_block_samples.is_some()
+            && matches!(config, AudioElementConfig::ObjectBased(c) if c.num_objects().get() == 1)
+        {
+            self.mono_position = Some(Vec::with_capacity(1));
         }
         self.active_elements.insert(id, *config);
         self.positions_queues.insert(
@@ -240,29 +251,57 @@ impl AudioElementsRenderer {
         positions: &ObjectPosition,
         duration: Samples,
     ) -> Result<(), OarError> {
-        if !self.active_elements.contains_key(&id) {
-            return Err(OarError::InvalidParameter);
-        }
-
-        // Convert cartesian to polar before sending to sub-renderers.
-        let safe_positions = match positions {
-            ObjectPosition::Cartesian(cart_coords) => {
-                let mut polar_coords = Vec::with_capacity(cart_coords.len());
-                for &cart in cart_coords {
-                    polar_coords.push(cartesian_to_polar_sector_float32(cart)?);
+        let context = self.positions_queues.get_mut(&id).ok_or(OarError::InvalidParameter)?;
+        let single = if self.fixed_block_samples == Some(duration)
+            && self.sub_frame_samples.is_none()
+            && context.positions.is_empty()
+            && self.mono_position.as_ref().is_some_and(|v| v.capacity() != 0)
+        {
+            match positions {
+                ObjectPosition::Cartesian(p) if p.len() == 1 => {
+                    Some(cartesian_to_polar_sector_float32(p[0])?)
                 }
-                ObjectPosition::Polar(polar_coords)
+                ObjectPosition::Polar(p) if p.len() == 1 => Some(p[0]),
+                _ => None,
             }
-            _ => positions.clone(),
+        } else {
+            None
         };
+        let safe_positions =
+            if let (Some(position), Some(spare)) = (single, self.mono_position.as_mut()) {
+                let mut slot = std::mem::take(spare);
+                slot.push(position);
+                ObjectPosition::Polar(slot)
+            } else {
+                match positions {
+                    ObjectPosition::Cartesian(coords) => {
+                        let mut polar = Vec::with_capacity(coords.len());
+                        for &cart in coords {
+                            polar.push(cartesian_to_polar_sector_float32(cart)?);
+                        }
+                        ObjectPosition::Polar(polar)
+                    }
+                    _ => positions.clone(),
+                }
+            };
 
-        let context = self.positions_queues.entry(id).or_default();
         if context.positions.is_empty() {
             context.start = 0;
         }
         context.positions.push_back(PositionsMetadataItem { positions: safe_positions, duration });
         context.duration += u32::from(duration);
         Ok(())
+    }
+
+    fn recycle_position(spare: &mut Option<Vec<PolarCoordinate>>, item: PositionsMetadataItem) {
+        if let Some(slot) = spare
+            && slot.capacity() == 0
+            && let ObjectPosition::Polar(mut coords) = item.positions
+            && coords.capacity() == 1
+        {
+            coords.clear();
+            *slot = coords;
+        }
     }
 
     /// Elapses time counters across queued metadata items after processing blocks
@@ -276,7 +315,9 @@ impl AudioElementsRenderer {
                     if dur_u32 <= context.start {
                         context.start -= dur_u32;
                         context.duration = context.duration.saturating_sub(dur_u32);
-                        context.positions.pop_front();
+                        if let Some(expired) = context.positions.pop_front() {
+                            Self::recycle_position(&mut self.mono_position, expired);
+                        }
                     } else {
                         break;
                     }
@@ -659,6 +700,37 @@ mod test {
             output.fill(1.0);
             Ok(())
         }
+    }
+
+    #[gtest]
+    fn reuses_single_object_position_after_each_block() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mock = Box::new(SharedMockRenderer::new(state));
+        let block = Samples::new(4).unwrap();
+        let mut router = AudioElementsRenderer::with_fixed_block_backend(
+            mock,
+            ChannelCount::new(1).unwrap(),
+            block,
+            block,
+        );
+        let config = AudioElementConfig::ObjectBased(ObjectBasedConfig::new(1, None).unwrap());
+        router.add_element(10, &config).unwrap();
+        let positions =
+            ObjectPosition::Polar(vec![PolarCoordinate::new_from_floats(0.0, 0.0, 1.0).unwrap()]);
+        let storage = router.mono_position.as_ref().unwrap().as_ptr();
+        for _ in 0..2 {
+            router.update_element_positions(10, &positions, block).unwrap();
+            assert_eq!(router.mono_position.as_ref().unwrap().capacity(), 0);
+            router.elapser_tick(4);
+            assert_eq!(router.mono_position.as_ref().unwrap().as_ptr(), storage);
+        }
+        router.set_sub_frame_samples(Some(Samples::new(2).unwrap()));
+        router.update_element_positions(10, &positions, block).unwrap();
+        assert_eq!(router.mono_position.as_ref().unwrap().as_ptr(), storage);
+        router.elapser_tick(4);
+        router.set_sub_frame_samples(Some(block));
+        router.update_element_positions(10, &positions, block).unwrap();
+        assert_eq!(router.mono_position.as_ref().unwrap().capacity(), 0);
     }
 
     #[gtest]
